@@ -185,6 +185,38 @@ private extension ZipFile {
         #expect(layout.text.attribute(DocxLayout.commentKey, at: range.upperBound + 2, effectiveRange: nil) == nil)
     }
 
+    /// Tables nested thousands deep (a fuzzed file of Apache POI's nests 5,000) once overflowed the stack of any
+    /// thread but the main one, a test's included: such a part is now refused before it's parsed.
+    @Test func aPartNestedThousandsDeepIsRefused() throws {
+        var body = ""
+        for level in 0..<3000 { body += "<w:tbl><w:tr><w:tc>" + Made.p("Level \(level)") }
+        for _ in 0..<3000 { body += "<w:p/></w:tc></w:tr></w:tbl>" }
+        #expect(throws: DocxError.unreadable("its parts are nested far deeper than any document's")) {
+            try Made.read(Made.docx(body: body))
+        }
+    }
+
+    /// Past 32 tables deep, a table's paragraphs are read as its cell's, without recursion, in the same order and
+    /// with the same ordinals as Walk gives.
+    @Test func tablesNestedDeepAreReadAsParagraphs() throws {
+        let depth = 100
+        var body = ""
+        for level in 0..<depth { body += "<w:tbl><w:tr><w:tc>" + Made.p("Level \(level)") }
+        for _ in 0..<depth { body += "<w:p/></w:tc></w:tr></w:tbl>" }
+        let document = try Made.read(Made.docx(body: body))
+        let paragraphs = Made.paragraphs(document.body).filter { !$0.text.isEmpty }
+        #expect(paragraphs.map(\.text) == (0..<depth).map { "Level \($0)" })
+        let all = Made.paragraphs(document.body)
+        #expect(all.compactMap(\.ordinal) == Array(0..<all.count))
+        let root = try DocxReader.xml(Data("<w:document \(Made.ns)><w:body>\(body)</w:body></w:document>".utf8))
+        #expect(Walk.paragraphs(in: try #require(root.w("body"))).count == all.count)
+        #expect(DocxLayout(document).text.length > 0)
+    }
+
+    @Test func nestingIsCountedFromTheTags() {
+        #expect(DocxReader.nesting(of: Data(#"<a><b x="1>2"><c/><!-- <d> --></b><?pi?></a>"#.utf8)) == 2)
+    }
+
     @Test func aDoctypeIsRefused() throws {
         let data = ZipFile.make([
             ("_rels/.rels", Data("<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>".utf8)),
@@ -238,6 +270,27 @@ private extension ZipFile {
         let lines = DocxLayout(document).text.string.split(separator: "\n").map(String.init)
         #expect(lines == ["1.\tIntro", "1.1\tSub", "(a)\tItem", "(b)\tItem", "(i)\tDeeper", "(c)\tItem",
                           "2.\tNext", "2.1\tSub", "•\tBullet", "5.\tRestarted", "I\tLegal", "1.1\tLegal", "None"])
+    }
+
+    /// Lists made from one definition count on together even when one gives a level its own look; only a
+    /// startOverride starts one again (Apache POI's NumberingWOverrides.docx, whose texts are the numbers Word shows).
+    @Test func aFormatOverrideCountsOnWithItsDefinition() throws {
+        let definitions = """
+            <w:abstractNum w:abstractNumId="9"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/>\
+            <w:lvlText w:val="%1"/></w:lvl></w:abstractNum>\
+            <w:num w:numId="19"><w:abstractNumId w:val="9"/></w:num>\
+            <w:num w:numId="22"><w:abstractNumId w:val="9"/><w:lvlOverride w:ilvl="0"><w:lvl w:ilvl="0">\
+            <w:start w:val="1"/><w:numFmt w:val="upperLetter"/><w:lvlText w:val="%1"/></w:lvl></w:lvlOverride></w:num>\
+            <w:num w:numId="23"><w:abstractNumId w:val="9"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="7"/>\
+            </w:lvlOverride></w:num>
+            """
+        let body = [Made.p("one", numbering: ("19", 0)), Made.p("two", numbering: ("22", 0)),
+                    Made.p("three", numbering: ("22", 0)), Made.p("four", numbering: ("19", 0)),
+                    Made.p("seven", numbering: ("23", 0))].joined()
+        let document = try Made.read(Made.docx(body: body, numbering: definitions))
+        var counter = NumberingCounter(document.numbering)
+        let labels = Made.paragraphs(document.body).compactMap { $0.properties.numbering.flatMap { counter.next($0)?.label } }
+        #expect(labels == ["1", "B", "C", "4", "7"])
     }
 
     @Test func hangingNumbersTabToTheText() throws {

@@ -39,6 +39,11 @@ public struct DocxReader {
     private var atom = 0
     private var ordinal: Int?
     private var hyperlinks: [String: String] = [:]
+    /// How many tables deep reading is. Past `maxTableDepth`, a table's paragraphs are read as the paragraphs of the
+    /// cell it's in, without recursion: a hostile file nests tables thousands deep, which overflowed the stack of a
+    /// thread that isn't the main one. Their order, and so their ordinals, are Walk's still.
+    private var tableDepth = 0
+    static let maxTableDepth = 32
 
     public static func read(_ url: URL) throws -> DocxDocument {
         let zip: ZipFile
@@ -121,6 +126,9 @@ public struct DocxReader {
         guard data.range(of: Data("<!DOCTYPE".utf8)) == nil else {
             throw DocxError.unreadable("a part declares a DTD, which Word documents never do")
         }
+        guard nesting(of: data) <= maxNesting else {
+            throw DocxError.unreadable("its parts are nested far deeper than any document's")
+        }
         let document: XMLDocument
         do {
             document = try XMLDocument(data: XMLText.protect(data),
@@ -130,6 +138,44 @@ public struct DocxReader {
         }
         guard let root = document.rootElement() else { throw DocxError.unreadable("a part is empty") }
         return root
+    }
+
+    /// How deep a part's elements may nest. Foundation's XML tree builds and frees itself by recursion, so a hostile
+    /// part nested thousands deep overflows the stack of any thread but the main one (a fuzzed file of Apache POI's
+    /// nests tables 5,000 deep). Real documents stay far below this: libxml2's own default limit is 256.
+    static let maxNesting = 512
+
+    /// The deepest an element nests in a part, counted from its tags without parsing it. Comments, processing
+    /// instructions and CDATA aren't elements; tags that close themselves don't nest.
+    static func nesting(of data: Data) -> Int {
+        data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Int in
+            var depth = 0, deepest = 0, at = 0
+            let count = bytes.count
+            while at < count {
+                guard bytes[at] == UInt8(ascii: "<"), at + 1 < count else { at += 1; continue }
+                let next = bytes[at + 1]
+                // The tag's end, skipping quoted attribute values (which may hold ">").
+                var end = at + 1
+                var quote: UInt8 = 0
+                while end < count {
+                    let byte = bytes[end]
+                    if quote != 0 { if byte == quote { quote = 0 } } else if byte == UInt8(ascii: "\"") || byte == UInt8(ascii: "'") {
+                        quote = byte
+                    } else if byte == UInt8(ascii: ">") { break }
+                    end += 1
+                }
+                if next == UInt8(ascii: "/") {
+                    depth -= 1
+                } else if next != UInt8(ascii: "?") && next != UInt8(ascii: "!") {
+                    if end > 0, end < count, bytes[end - 1] != UInt8(ascii: "/") {
+                        depth += 1
+                        deepest = max(deepest, depth)
+                    }
+                }
+                at = end + 1
+            }
+            return deepest
+        }
     }
 
     func data(_ part: String) throws -> Data? {
@@ -198,8 +244,29 @@ public struct DocxReader {
             case "p":
                 if page == nil, let section = element.w("pPr")?.w("sectPr") { page = Self.page(section) }
                 out.append(.paragraph(paragraph(element)))
-            case "tbl": out.append(.table(table(element)))
+            case "tbl":
+                if tableDepth < Self.maxTableDepth {
+                    tableDepth += 1
+                    out.append(.table(table(element)))
+                    tableDepth -= 1
+                } else {
+                    out += flattened(element)
+                }
             case "sectPr": if page == nil { page = Self.page(element) }
+            default: break
+            }
+        }
+        return out
+    }
+
+    /// The paragraphs of a table and of every table inside it, in reading order, read without recursion.
+    mutating func flattened(_ table: XMLElement) -> [Block] {
+        var out: [Block] = []
+        var pending: [XMLElement] = Walk.tableBlocks(table).reversed()
+        while let element = pending.popLast() {
+            switch element.localName {
+            case "p": out.append(.paragraph(paragraph(element)))
+            case "tbl": pending += Walk.tableBlocks(element).reversed()
             default: break
             }
         }

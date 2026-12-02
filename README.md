@@ -51,8 +51,10 @@ that isn't a Word document, or is damaged, throws `DocxError.unreadable` with th
 ## Safety
 
 A .docx comes from anywhere, so the zip and XML are read with care: names that would leave the package are refused,
-a member claiming to be huge isn't unpacked, each member's checksum is checked, and XML with a DOCTYPE is refused
-(no entities, so no entity expansion).
+a member claiming to be huge isn't unpacked, each member's checksum is checked, XML with a DOCTYPE is refused
+(no entities, so no entity expansion), and a part nested far deeper than any document's (over 512 levels) is refused
+before it's parsed, as Foundation's XML tree builds and frees itself by recursion. Tables more than 32 deep are read
+as their cells' paragraphs, without recursion. So reading is safe off the main thread, in a `Task`, too.
 
 ## Notes on Word's XML
 

@@ -103,8 +103,10 @@ public struct NumberingCounter: Sendable {
         guard reference.id != "0", let instance = numbering.instances[reference.id],
               let level = numbering.level(reference) else { return nil }
         let at = max(0, min(8, reference.level))
-        // Lists made from one definition count on together, unless one starts its own numbers again.
-        let key = instance.starts.isEmpty && instance.levels.isEmpty ? "a:" + instance.abstract : "n:" + reference.id
+        // Lists made from one definition count on together, even one that gives a level its own look (a level of
+        // its own in lvlOverride: "A" where the others show "1"); only one that starts its numbers again
+        // (startOverride) counts on its own. As Word does: 1, then B and C in the lettered list, then 4.
+        let key = instance.starts.isEmpty ? "a:" + instance.abstract : "n:" + reference.id
         var count = counts[key] ?? Array(repeating: nil, count: 9)
         count[at] = (count[at] ?? level.start - 1) + 1
         for deeper in (at + 1)..<9 {

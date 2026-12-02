@@ -58,20 +58,25 @@ enum Walk {
         return out
     }
 
-    /// Every paragraph of the body, tables' included, in the order they're read.
+    /// Every paragraph of the body, tables' included, in the order they're read. Without recursion: a table's blocks
+    /// take its place in the list still to read, so tables nested thousands deep (a hostile file) can't overflow the
+    /// stack of a thread that isn't the main one.
     static func paragraphs<N: WordNode>(in body: N) -> [N] where N.Node == N {
         var out: [N] = []
-        for block in blocks(in: body) {
+        var pending: [N] = blocks(in: body).reversed()
+        while let block = pending.popLast() {
             switch block.localName {
             case "p": out.append(block)
-            case "tbl":
-                for row in gather("tr", in: block) {
-                    for cell in gather("tc", in: row) { out += paragraphs(in: cell) }
-                }
+            case "tbl": pending += tableBlocks(block).reversed()
             default: break
             }
         }
         return out
+    }
+
+    /// A table's blocks, cell by cell in reading order (a table inside a cell is one block).
+    static func tableBlocks<N: WordNode>(_ table: N) -> [N] where N.Node == N {
+        gather("tr", in: table).flatMap { row in gather("tc", in: row).flatMap { blocks(in: $0) } }
     }
 
     /// A paragraph's runs, in order, through the containers runs sit in.

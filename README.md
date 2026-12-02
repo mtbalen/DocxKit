@@ -14,6 +14,12 @@ XML, Word's styles and numbering, and the text as Word shows it.
 - **Keeps the file as it was.** Reading changes nothing. The zip can be written again with some parts replaced and
   every other part copied byte for byte, so a tool that edits one part leaves the rest exactly as Word wrote it.
 
+![A sample document laid out by DocxKit: numbered paragraphs, tracked changes by two authors, a comment, a table and a footnote](docs/screenshot.png)
+
+*`docs/Example.docx` laid out by `DocxLayout` with All Markup and drawn in an `NSTextView`: numbering, tracked
+changes in each author's colour, a comment's text shaded, a table and a footnote. Table borders are drawn in black
+whatever colour the document gives them.*
+
 macOS 14 or later: it reads XML with Foundation's `XMLDocument` and lays out with AppKit.
 
 ## Using it

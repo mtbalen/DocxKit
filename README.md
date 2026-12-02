@@ -20,7 +20,7 @@ macOS 14 or later: it reads XML with Foundation's `XMLDocument` and lays out wit
 
 ```swift
 // Package.swift
-.package(url: "https://github.com/…/DocxKit", from: "0.1.0")
+.package(url: "https://github.com/mtbalen/DocxKit", from: "0.1.0")
 ```
 
 ```swift

@@ -1,19 +1,5 @@
 import AppKit
 
-/// How tracked changes show: every change marked (as Word's All Markup), the text as it reads with them all accepted,
-/// or as it read before them.
-public enum MarkupMode: String, CaseIterable, Sendable {
-    case all, accepted, original
-
-    public var title: String {
-        switch self {
-        case .all: "All Markup"
-        case .accepted: "No Markup"
-        case .original: "Original"
-        }
-    }
-}
-
 /// A body paragraph as laid out: where its text is, how much of it is its number, and where each piece of the rest
 /// came from (an atom of the paragraph), so a place in the text can be turned into a place in the document and back.
 public struct LaidParagraph: Sendable, Equatable {
@@ -111,8 +97,14 @@ public struct DocxLayout {
         builder.paragraphStart = 0
         let style = paragraph.style ?? document.styles.defaultParagraph
         for run in paragraph.runs { builder.run(run, paragraphStyle: style) }
-        let markRun = paragraph.markProperties.over(document.styles.run(paragraphStyle: style, runStyle: nil))
-        builder.out.append(NSAttributedString(string: "\n", attributes: builder.attributes(markRun, change: nil, link: nil)))
+        // A paragraph that runs on into the next (its mark gone in this view) has no line end of its own.
+        let ended = old.range.length > 0
+            && (text.string as NSString).character(at: old.range.upperBound - 1) == 0x0A
+        if ended {
+            let markRun = paragraph.markProperties.over(document.styles.run(paragraphStyle: style, runStyle: nil))
+            builder.out.append(NSAttributedString(string: "\n",
+                                                  attributes: builder.attributes(markRun, change: nil, link: nil)))
+        }
         let whole = NSRange(location: 0, length: builder.out.length)
         if let shape = text.attribute(.paragraphStyle, at: old.range.location, effectiveRange: nil) {
             builder.out.addAttribute(.paragraphStyle, value: shape, range: whole)
@@ -209,9 +201,9 @@ public struct DocxLayout {
         }
 
         mutating func blocks(_ blocks: [Block], in textBlocks: [NSTextBlock]) {
-            for block in blocks {
+            for block in blocks.shown(markup) {
                 switch block {
-                case .paragraph(let paragraph): self.paragraph(paragraph, in: textBlocks)
+                case .paragraphs(let paragraphs): self.paragraph(paragraphs, in: textBlocks)
                 case .table(let table): self.table(table, in: textBlocks)
                 }
             }
@@ -219,7 +211,11 @@ public struct DocxLayout {
 
         // MARK: Paragraphs
 
-        mutating func paragraph(_ paragraph: Paragraph, in textBlocks: [NSTextBlock]) {
+        /// Paragraphs laid out as one: those whose marks are gone in this view running on into the last, whose
+        /// formatting and number the whole takes (`Paragraph(joining:)`). Each is still a `LaidParagraph` of its own,
+        /// the first with the number.
+        mutating func paragraph(_ joined: [Paragraph], in textBlocks: [NSTextBlock]) {
+            guard let paragraph = joined.last else { return }
             let styles = document.styles
             let style = paragraph.style ?? styles.defaultParagraph
             let fromStyle = styles.paragraph(style)
@@ -229,9 +225,6 @@ public struct DocxLayout {
             let markRun = paragraph.markProperties.over(styles.run(paragraphStyle: style, runStyle: nil))
             let paragraphStyle = self.paragraphStyle(properties, in: textBlocks)
             let start = out.length
-            let openAtStart = openComments
-            paragraphStart = start
-            segments = []
 
             if let numbered, !(markRun.hidden ?? false) {
                 let labelRun = numbered.level.run.over(markRun)
@@ -244,24 +237,36 @@ public struct DocxLayout {
                 out.append(NSAttributedString(string: label, attributes: attributes(labelRun, change: nil, link: nil)))
             }
             let labelLength = out.length - start
-            for (index, run) in paragraph.runs.enumerated() {
-                spaceAfterMark = !Self.startsWithSpace(paragraph.runs.dropFirst(index + 1).first)
-                self.run(run, paragraphStyle: style)
+            var partStart = start
+            for (at, part) in joined.enumerated() {
+                let openAtStart = openComments
+                paragraphStart = partStart
+                segments = []
+                for (index, run) in part.runs.enumerated() {
+                    let following = part.runs.dropFirst(index + 1).first ?? joined.dropFirst(at + 1).first?.runs.first
+                    spaceAfterMark = !Self.startsWithSpace(following)
+                    self.run(run, paragraphStyle: style)
+                }
+                if at == joined.count - 1 {
+                    // An empty paragraph still has its line, as tall as its mark's type.
+                    out.append(NSAttributedString(string: "\n", attributes: attributes(markRun, change: nil, link: nil)))
+                }
+                let range = NSRange(location: partStart, length: out.length - partStart)
+                let label = at == 0 ? labelLength : 0
+                if let ordinal = part.ordinal {
+                    paragraphs.append(LaidParagraph(ordinal: ordinal, range: range, labelLength: label,
+                                                    segments: segments, openComments: openAtStart))
+                } else if let key = currentNoteKey {
+                    noteLaid[key, default: []].append(LaidParagraph(ordinal: 0, range: range, labelLength: label,
+                                                                    segments: segments, openComments: openAtStart))
+                }
+                partStart = out.length
             }
-            // An empty paragraph still has its line, as tall as its mark's type.
-            out.append(NSAttributedString(string: "\n", attributes: attributes(markRun, change: nil, link: nil)))
             let range = NSRange(location: start, length: out.length - start)
             out.addAttribute(.paragraphStyle, value: paragraphStyle, range: range)
             // How the pages may break round it (Word's keep-with-next; widow control, on unless turned off).
             if properties.keepNext == true { out.addAttribute(DocxLayout.keepWithNextKey, value: true, range: range) }
             if properties.widowControl == false { out.addAttribute(DocxLayout.linesAloneKey, value: true, range: range) }
-            if let ordinal = paragraph.ordinal {
-                paragraphs.append(LaidParagraph(ordinal: ordinal, range: range, labelLength: labelLength,
-                                                segments: segments, openComments: openAtStart))
-            } else if let key = currentNoteKey {
-                noteLaid[key, default: []].append(LaidParagraph(ordinal: 0, range: range, labelLength: labelLength,
-                                                                segments: segments, openComments: openAtStart))
-            }
 
             let contextual = properties.contextualSpacing ?? false
             // Word's rule: a paragraph that asks for it drops its own spacing next to one of the same style.
@@ -339,9 +344,7 @@ public struct DocxLayout {
                                                                      runStyle: run.properties.style))
             if properties.hidden ?? false { return }
             let change = markup == .all ? run.change : nil
-            switch run.kind {
-            case .commentStart, .commentEnd: break
-            default:
+            if !run.kind.isMarker {
                 if let change {
                     if change != lastChange { changeCount += 1 }
                     if !authors.contains(change.author) { authors.append(change.author) }
@@ -395,6 +398,7 @@ public struct DocxLayout {
                     commentStarts[id] = out.length
                 }
             case .commentEnd(let id): close(id)
+            case .fieldStart, .fieldEnd, .bookmarkStart, .bookmarkEnd: break
             }
         }
 
@@ -581,7 +585,7 @@ public struct DocxLayout {
                     if out.length == start {
                         var empty = Paragraph()
                         empty.style = nil
-                        paragraph(empty, in: outer + [block])
+                        paragraph([empty], in: outer + [block])
                     }
                 }
             }

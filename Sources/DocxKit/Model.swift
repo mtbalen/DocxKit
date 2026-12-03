@@ -39,6 +39,72 @@ public enum Block: Sendable {
     case table(Table)
 }
 
+/// How tracked changes show: every change marked (as Word's All Markup), the text as it reads with them all accepted,
+/// or as it read before them.
+public enum MarkupMode: String, CaseIterable, Sendable {
+    case all, accepted, original
+
+    public var title: String {
+        switch self {
+        case .all: "All Markup"
+        case .accepted: "No Markup"
+        case .original: "Original"
+        }
+    }
+}
+
+/// Blocks as they read in a view of the tracked changes: a paragraph whose mark is gone in it (deleted, and changes
+/// accepted; inserted, and rejected) runs on into the paragraph after it, as Word joins them. The paragraphs of each
+/// joined one are given in order, the one whose mark is kept last.
+public enum ShownBlock: Sendable {
+    case paragraphs([Paragraph])
+    case table(Table)
+}
+
+extension Array where Element == Block {
+    /// These blocks as they read with `markup`, paragraphs that join kept apart (for laying each out where it was).
+    /// A paragraph joins only the paragraph right after it. One whose mark is gone with nothing after it to join (it
+    /// comes before a table, or last) is left out when nothing in it shows either, and otherwise stays as it is: as
+    /// Word does.
+    public func shown(_ markup: MarkupMode) -> [ShownBlock] {
+        var out: [ShownBlock] = []
+        var joining: [Paragraph] = []
+        for (index, block) in enumerated() {
+            switch block {
+            case .table(let table):
+                out.append(.table(table))
+            case .paragraph(let paragraph):
+                joining.append(paragraph)
+                let nextIsParagraph = if index + 1 < count, case .paragraph = self[index + 1] { true } else { false }
+                guard paragraph.joinsNext(markup) else {
+                    out.append(.paragraphs(joining))
+                    joining = []
+                    continue
+                }
+                if nextIsParagraph { continue }
+                while let last = joining.last, last.joinsNext(markup), last.showsNothing(markup) { joining.removeLast() }
+                if !joining.isEmpty { out.append(.paragraphs(joining)) }
+                joining = []
+            }
+        }
+        return out
+    }
+
+    /// These blocks as they read with `markup`, each set of paragraphs that join made one (`Paragraph(joining:)`),
+    /// its ordinal the first's that shows anything (a clause deleted whole, run on into the next, isn't where it is).
+    public func joined(_ markup: MarkupMode) -> [Block] {
+        shown(markup).map { shown in
+            switch shown {
+            case .paragraphs(let paragraphs):
+                var joined = Paragraph(joining: paragraphs)
+                joined.ordinal = (paragraphs.first { !$0.showsNothing(markup) } ?? paragraphs.last)?.ordinal
+                return .paragraph(joined)
+            case .table(let table): return .table(table)
+            }
+        }
+    }
+}
+
 public struct Paragraph: Sendable {
     /// Its place among the body's paragraphs (tables' included), counted from 0; nil for a note's.
     public var ordinal: Int?
@@ -51,6 +117,25 @@ public struct Paragraph: Sendable {
     public var markChange: Change?
 
     public init() {}
+
+    /// Paragraphs joined into one, as Word joins them when the marks between them go: their runs in order, with the
+    /// formatting, style and number of the last, whose mark is the one kept. The ordinal is the first's, where the
+    /// joined paragraph starts.
+    public init(joining paragraphs: [Paragraph]) {
+        self = paragraphs.last ?? Paragraph()
+        ordinal = paragraphs.first?.ordinal
+        runs = paragraphs.flatMap(\.runs)
+    }
+
+    /// Whether nothing in it shows with `markup`: all it holds is changes that are gone, or marks.
+    public func showsNothing(_ markup: MarkupMode) -> Bool {
+        runs.allSatisfy { run in run.kind.isMarker || (run.change.map { !$0.isShown(markup) } ?? false) }
+    }
+
+    /// Whether its mark is gone with `markup`, so it runs on into the next paragraph.
+    public func joinsNext(_ markup: MarkupMode) -> Bool {
+        markChange.map { !$0.isShown(markup) } ?? false
+    }
 
     /// Its text as written (tracked deletions included, insertions too), for tests and quotations.
     public var text: String {
@@ -80,6 +165,21 @@ public struct Run: Sendable {
         case commentStart(String)
         case commentEnd(String)
         case picture
+        /// Where a field's result starts, with the field's instruction (" REF _Ref1 \h "), and where it ends. Its
+        /// result is the runs between (the text Word last showed for it). A field can run over paragraphs.
+        case fieldStart(String)
+        case fieldEnd
+        /// Where a bookmark starts, by its id and name ("_Ref1"), and where it ends, by its id.
+        case bookmarkStart(id: String, name: String)
+        case bookmarkEnd(String)
+
+        /// A mark of where something starts or ends, with no text of its own.
+        public var isMarker: Bool {
+            switch self {
+            case .commentStart, .commentEnd, .fieldStart, .fieldEnd, .bookmarkStart, .bookmarkEnd: true
+            default: false
+            }
+        }
     }
 
     public var kind: Kind
@@ -113,6 +213,16 @@ public struct Change: Sendable, Equatable {
 
     /// Whether the run is in the text once every change is accepted.
     public var survivesAccepting: Bool { kind == .insertion || kind == .moveTo }
+
+    /// Whether what it changed is there with `markup`: always with every change marked, else as accepting or
+    /// rejecting leaves it.
+    public func isShown(_ markup: MarkupMode) -> Bool {
+        switch markup {
+        case .all: true
+        case .accepted: survivesAccepting
+        case .original: !survivesAccepting
+        }
+    }
 }
 
 public struct Table: Sendable {

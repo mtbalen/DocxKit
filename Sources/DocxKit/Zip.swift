@@ -29,18 +29,13 @@ public struct ZipFile: Sendable {
 
     /// Above this, a member unpacked is a zip bomb: the longest pleading's document.xml is a few megabytes.
     public static let maxMemberBytes = 256 << 20
-    /// All the members read from one file, unpacked, at most this.
+    /// All the members unpacked in one reading of a file (`read(_:budget:)`), at most this.
     public static let maxArchiveBytes = 512 << 20
 
     public let data: Data
     /// The members in the order the central directory lists them (the order they're written back in).
     public private(set) var members: [Member] = []
     private var index: [String: Int] = [:]
-    private let inflated = Tally()
-
-    private final class Tally: @unchecked Sendable {
-        var bytes = 0
-    }
 
     public init(url: URL) throws {
         try self.init(data: Data(contentsOf: url))
@@ -104,14 +99,22 @@ public struct ZipFile: Sendable {
 
     public func contains(_ name: String) -> Bool { index[name] != nil }
 
-    /// The unpacked bytes of member `name`, or nil when there's no such member. Throws `tooBig` past either budget.
+    /// The unpacked bytes of member `name`, or nil when there's no such member. Throws `tooBig` past
+    /// `maxMemberBytes`.
     public func read(_ name: String) throws -> Data? {
+        var budget = Self.maxArchiveBytes
+        return try read(name, budget: &budget)
+    }
+
+    /// The same, counted against `budget`, the bytes a reading of several members may still unpack (start it at
+    /// `maxArchiveBytes`): throws `tooBig` when the member would take more, and takes its size off when it doesn't.
+    /// The budget is the caller's, so the archive holds nothing that changes and can be read from any thread.
+    public func read(_ name: String, budget: inout Int) throws -> Data? {
         guard let at = index[name] else { return nil }
         let member = members[at]
         if member.method == 0, member.compressedSize != member.size { throw Failure.corrupt }
-        guard member.size <= Self.maxMemberBytes, inflated.bytes + member.size <= Self.maxArchiveBytes
-        else { throw Failure.tooBig }
-        inflated.bytes += member.size
+        guard member.size <= Self.maxMemberBytes, member.size <= budget else { throw Failure.tooBig }
+        budget -= member.size
         let start = member.localOffset + 30 + Int(u16(member.localOffset + 26)) + Int(u16(member.localOffset + 28))
         let packed = data[start ..< start + member.compressedSize]
         let out: Data

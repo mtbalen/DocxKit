@@ -26,6 +26,8 @@ public struct DocxReader {
     /// The main part's name ("word/document.xml") and its relationships by id.
     public let mainPart: String
     var relationships: [String: Relationship]
+    /// What this reading of the file may still unpack (`ZipFile.read(_:budget:)`).
+    var budget = ZipFile.maxArchiveBytes
 
     struct Relationship {
         let type: String
@@ -33,8 +35,21 @@ public struct DocxReader {
         let external: Bool
     }
 
-    /// Fields being read through: for each, whether its result has been reached (only results are shown).
-    private var fields: [Bool] = []
+    /// Fields being read through, outermost first: each one's instruction so far, and whether its result has been
+    /// reached (only results are shown).
+    private var fields: [OpenField] = []
+
+    struct OpenField {
+        var instruction = ""
+        var inResult = false
+    }
+
+    /// Whether reading is in a field's instruction, where nothing is shown.
+    private var inInstruction: Bool { fields.contains { !$0.inResult } }
+
+    /// The most grid columns a table is taken to have, and so the most a cell may span or a row skip. Word allows 63;
+    /// a file claiming millions would have the grid made that wide.
+    static let maxColumns = 1000
     /// The atom being read in the paragraph being read, and the body's paragraphs so far (nil while reading notes).
     private var atom = 0
     private var ordinal: Int?
@@ -73,19 +88,19 @@ public struct DocxReader {
     public init(_ zip: ZipFile) throws {
         self.zip = zip
         do {
-            let packageRelations = try Self.relationships(in: zip, for: "")
+            let packageRelations = try Self.relationships(in: zip, for: "", budget: &budget)
             let main = packageRelations.values.first { $0.type.hasSuffix("/officeDocument") && !$0.external }?.target
             guard let main, zip.contains(main) else { throw DocxError.unreadable("it has no document inside") }
             mainPart = main
-            relationships = try Self.relationships(in: zip, for: main)
+            relationships = try Self.relationships(in: zip, for: main, budget: &budget)
         } catch let failure as ZipFile.Failure {
             throw DocxError.unreadable(Self.describe(failure))
         }
     }
 
     /// A part's relationships (`_rels/x.xml.rels` beside it; the package's own for ""), targets made part names.
-    static func relationships(in zip: ZipFile, for part: String) throws -> [String: Relationship] {
-        guard let data = try zip.read(relationshipsPart(for: part)) else { return [:] }
+    static func relationships(in zip: ZipFile, for part: String, budget: inout Int) throws -> [String: Relationship] {
+        guard let data = try zip.read(relationshipsPart(for: part), budget: &budget) else { return [:] }
         return try relationships(from: data, for: part)
     }
 
@@ -178,8 +193,8 @@ public struct DocxReader {
         }
     }
 
-    func data(_ part: String) throws -> Data? {
-        try zip.read(part)
+    mutating func data(_ part: String) throws -> Data? {
+        try zip.read(part, budget: &budget)
     }
 
     /// The part a relationship of this type points at (styles, numbering, comments…), by name.
@@ -187,7 +202,7 @@ public struct DocxReader {
         relationships.values.first(where: { $0.type.hasSuffix(suffix) && !$0.external })?.target
     }
 
-    func part(ofType suffix: String) throws -> XMLElement? {
+    mutating func part(ofType suffix: String) throws -> XMLElement? {
         guard let target = partName(ofType: suffix), let data = try data(target) else { return nil }
         return try Self.xml(data)
     }
@@ -301,6 +316,8 @@ public struct DocxReader {
                 paragraph.markProperties = Self.runProperties(mark)
                 if let inserted = mark.w("ins") { paragraph.markChange = Self.change(.insertion, inserted) }
                 if let deleted = mark.w("del") { paragraph.markChange = Self.change(.deletion, deleted) }
+                if let moved = mark.w("moveFrom") { paragraph.markChange = Self.change(.moveFrom, moved) }
+                if let moved = mark.w("moveTo") { paragraph.markChange = Self.change(.moveTo, moved) }
             }
         }
         atom = 0
@@ -338,11 +355,22 @@ public struct DocxReader {
             case "hyperlink":
                 let address = element.attr("id", namespaces: Self.relationshipNamespaces).flatMap { hyperlinks[$0] }
                 inlines(in: element, change: change, link: address ?? link, into: &runs)
-            case "smartTag", "customXml", "fldSimple", "dir", "bdo": inlines(in: element, change: change, link: link, into: &runs)
+            case "smartTag", "customXml", "dir", "bdo": inlines(in: element, change: change, link: link, into: &runs)
+            case "fldSimple":
+                // Its instruction is an attribute and its runs are its result: the same marks as a field in runs.
+                let shown = !inInstruction
+                if shown { runs.append(Run(.fieldStart(element.attr("instr") ?? ""), change: change, link: link)) }
+                inlines(in: element, change: change, link: link, into: &runs)
+                if shown { runs.append(Run(.fieldEnd, change: change, link: link)) }
             case "sdt":
                 if let content = element.w("sdtContent") { inlines(in: content, change: change, link: link, into: &runs) }
             case "commentRangeStart": if let id = element.attr("id") { runs.append(Run(.commentStart(id))) }
             case "commentRangeEnd": if let id = element.attr("id") { runs.append(Run(.commentEnd(id))) }
+            case "bookmarkStart":
+                if let id = element.attr("id"), let name = element.attr("name") {
+                    runs.append(Run(.bookmarkStart(id: id, name: name)))
+                }
+            case "bookmarkEnd": if let id = element.attr("id") { runs.append(Run(.bookmarkEnd(id))) }
             default: break
             }
         }
@@ -353,7 +381,7 @@ public struct DocxReader {
         var at = 0
         func add(_ kind: Run.Kind) {
             // Text in a field's instructions (between its start and its result) isn't shown.
-            if fields.contains(false), kind != .noteMark { return }
+            if inInstruction, kind != .noteMark { return }
             var made = Run(kind, properties: properties, change: change, link: link)
             made.atom = at
             runs.append(made)
@@ -380,11 +408,22 @@ public struct DocxReader {
             case "endnoteReference": if let id = child.attr("id") { add(.endnote(id)) }
             case "footnoteRef", "endnoteRef": add(.noteMark)
             case "drawing", "pict", "object": add(.picture)
+            case "instrText":
+                if let last = fields.indices.last, !fields[last].inResult {
+                    fields[last].instruction += XMLText.restore(child.stringValue ?? "")
+                }
             case "fldChar":
                 switch child.attr("fldCharType") {
-                case "begin": fields.append(false)
-                case "separate": if !fields.isEmpty { fields[fields.count - 1] = true }
-                case "end": _ = fields.popLast()
+                case "begin": fields.append(OpenField())
+                case "separate":
+                    guard let last = fields.indices.last, !fields[last].inResult else { break }
+                    fields[last].inResult = true
+                    add(.fieldStart(fields[last].instruction))
+                case "end":
+                    guard let field = fields.popLast() else { break }
+                    // A field with no result (an index entry, say) still marks where it was.
+                    if !field.inResult { add(.fieldStart(field.instruction)) }
+                    add(.fieldEnd)
                 default: break
                 }
             default: break
@@ -403,15 +442,15 @@ public struct DocxReader {
             table.borders = properties.w("tblBorders").flatMap(Self.borders)
             table.indent = properties.w("tblInd")?.int("w") ?? 0
         }
-        table.grid = element.w("tblGrid")?.ws("gridCol").map { $0.int("w") ?? 0 } ?? []
+        table.grid = element.w("tblGrid")?.ws("gridCol").prefix(Self.maxColumns).map { max(0, $0.int("w") ?? 0) } ?? []
         for row in Walk.gather("tr", in: element) {
             var made = TableRow()
-            made.skipped = row.w("trPr")?.w("gridBefore")?.int() ?? 0
+            made.skipped = min(max(0, row.w("trPr")?.w("gridBefore")?.int() ?? 0), Self.maxColumns)
             let cells = Walk.gather("tc", in: row)
             for cell in cells {
                 var made_ = TableCell()
                 if let properties = cell.w("tcPr") {
-                    made_.span = max(1, properties.w("gridSpan")?.int() ?? 1)
+                    made_.span = min(max(1, properties.w("gridSpan")?.int() ?? 1), Self.maxColumns)
                     if let merge = properties.w("vMerge") {
                         made_.merge = merge.attr("val") == "restart" ? .starts : .continues
                     }
@@ -423,8 +462,11 @@ public struct DocxReader {
             }
             table.rows.append(made)
         }
-        // A table with no grid (some generators leave it out) gets even columns, as many as its widest row.
-        let widest = table.rows.map { $0.skipped + $0.cells.reduce(0) { $0 + $1.span } }.max() ?? 0
+        // A table with no grid (some generators leave it out) gets even columns, as many as its widest row (each
+        // row counted no further than the most columns there can be, so a row of many wide cells can't overflow).
+        let widest = table.rows.map { row in
+            row.cells.reduce(row.skipped) { min($0 + $1.span, Self.maxColumns) }
+        }.max() ?? 0
         if table.grid.count < widest { table.grid += Array(repeating: 0, count: widest - table.grid.count) }
         return table
     }
@@ -560,7 +602,7 @@ public struct DocxReader {
             var instance = Numbering.Instance(abstract: abstract)
             for override in element.ws("lvlOverride") {
                 guard let at = override.int("ilvl") else { continue }
-                if let start = override.w("startOverride")?.int() { instance.starts[at] = start }
+                if let start = override.w("startOverride")?.int() { instance.starts[at] = min(max(0, start), 32767) }
                 if let level = override.w("lvl") { instance.levels[at] = Self.level(level) }
             }
             numbering.instances[id] = instance
@@ -577,7 +619,9 @@ public struct DocxReader {
 
     static func level(_ element: XMLElement) -> Numbering.Level {
         var level = Numbering.Level()
-        level.start = element.w("start")?.int() ?? 1
+        // Word takes 0 to 32,767; a letter format writes a number past 26 as a letter repeated (AA…), so a start
+        // in the billions would make every label as long.
+        level.start = min(max(0, element.w("start")?.int() ?? 1), 32767)
         level.format = element.w("numFmt")?.attr("val") ?? "decimal"
         level.text = element.w("lvlText")?.attr("val") ?? ""
         level.suffix = element.w("suff")?.attr("val") ?? "tab"
@@ -655,18 +699,25 @@ extension XMLElement {
         return attribute(forName: name)?.stringValue
     }
 
+    /// An attribute as a whole number, or nil when it isn't one or is beyond `XMLElement.largestInt` either way (no
+    /// length, size or count in a real document comes near it; one that does would overflow what's worked out from it).
     func int(_ name: String = "val") -> Int? {
         guard let text = attr(name) else { return nil }
-        if let value = Int(text) { return value }
+        if let value = Int(text) { return abs(value) <= Self.largestInt ? value : nil }
         // Lengths may come with units in strict files ("12pt", "1in"); take the number in twips.
         let number = text.prefix { $0.isNumber || $0 == "-" || $0 == "." }
         guard let value = Double(number) else { return nil }
-        switch text.dropFirst(number.count) {
-        case "pt": return Int(value * 20)
-        case "in": return Int(value * 1440)
-        case "cm": return Int(value * 567)
-        case "mm": return Int(value * 56.7)
-        default: return Int(value)
+        let twips: Double = switch text.dropFirst(number.count) {
+        case "pt": value * 20
+        case "in": value * 1440
+        case "cm": value * 567
+        case "mm": value * 56.7
+        default: value
         }
+        guard twips.isFinite, abs(twips) <= Double(Self.largestInt) else { return nil }
+        return Int(twips)
     }
+
+    /// The largest number taken from an attribute: 2³¹ − 1, as Word's own fields hold.
+    static let largestInt = Int(Int32.max)
 }

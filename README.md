@@ -4,7 +4,8 @@ Word documents (.docx) read in Swift and laid out for AppKit's text system, with
 XML, Word's styles and numbering, and the text as Word shows it.
 
 - **Reads** the body, tables (grid spans and merged cells), footnotes and endnotes, comments and their threads,
-  tracked insertions and deletions with their authors and dates, fields (their results), hyperlinks, sections' page
+  tracked insertions and deletions with their authors and dates (paragraph marks' too: paragraphs whose marks go are
+  joined as Word joins them), fields (their results, marked with their instructions), bookmarks, hyperlinks, sections' page
   size and margins, styles with their inheritance, and list numbering (decimal, letters, Roman, ordinals, legal
   numbering such as 1.2.3).
 - **Lays out** a document as an `NSAttributedString` ready for an `NSTextView`: fonts (falling back to ones the Mac

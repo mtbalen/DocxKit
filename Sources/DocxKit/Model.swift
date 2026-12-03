@@ -59,13 +59,17 @@ public enum MarkupMode: String, CaseIterable, Sendable {
 public enum ShownBlock: Sendable {
     case paragraphs([Paragraph])
     case table(Table)
+    /// Paragraphs that are gone in this view: their marks are gone and nothing in them shows, with no paragraph
+    /// after them to join (before a table, or last). Word takes them out; they're given so that whatever keeps a
+    /// place for every paragraph (a layout's, by ordinal) can keep theirs, empty.
+    case gone([Paragraph])
 }
 
 extension Array where Element == Block {
     /// These blocks as they read with `markup`, paragraphs that join kept apart (for laying each out where it was).
     /// A paragraph joins only the paragraph right after it. One whose mark is gone with nothing after it to join (it
-    /// comes before a table, or last) is left out when nothing in it shows either, and otherwise stays as it is: as
-    /// Word does.
+    /// comes before a table, or last) is gone when nothing in it shows either (`.gone`), and otherwise stays as it
+    /// is: as Word does.
     public func shown(_ markup: MarkupMode) -> [ShownBlock] {
         var out: [ShownBlock] = []
         var joining: [Paragraph] = []
@@ -82,8 +86,12 @@ extension Array where Element == Block {
                     continue
                 }
                 if nextIsParagraph { continue }
-                while let last = joining.last, last.joinsNext(markup), last.showsNothing(markup) { joining.removeLast() }
+                var gone: [Paragraph] = []
+                while let last = joining.last, last.joinsNext(markup), last.showsNothing(markup) {
+                    gone.insert(joining.removeLast(), at: 0)
+                }
                 if !joining.isEmpty { out.append(.paragraphs(joining)) }
+                if !gone.isEmpty { out.append(.gone(gone)) }
                 joining = []
             }
         }
@@ -92,16 +100,26 @@ extension Array where Element == Block {
 
     /// These blocks as they read with `markup`, each set of paragraphs that join made one (`Paragraph(joining:)`),
     /// its ordinal the first's that shows anything (a clause deleted whole, run on into the next, isn't where it is).
+    /// Paragraphs that are gone are left out.
     public func joined(_ markup: MarkupMode) -> [Block] {
-        shown(markup).map { shown in
+        shown(markup).compactMap { shown in
             switch shown {
             case .paragraphs(let paragraphs):
                 var joined = Paragraph(joining: paragraphs)
-                joined.ordinal = (paragraphs.first { !$0.showsNothing(markup) } ?? paragraphs.last)?.ordinal
+                joined.ordinal = paragraphs[paragraphs.firstShowing(markup)].ordinal
                 return .paragraph(joined)
             case .table(let table): return .table(table)
+            case .gone: return nil
             }
         }
+    }
+}
+
+extension Array where Element == Paragraph {
+    /// Which of paragraphs joined is where the joined one starts: the first in which anything shows (a clause deleted
+    /// whole, run on into the next, isn't), or the first when none does.
+    public func firstShowing(_ markup: MarkupMode) -> Int {
+        firstIndex { !$0.showsNothing(markup) } ?? 0
     }
 }
 

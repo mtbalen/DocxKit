@@ -205,15 +205,32 @@ public struct DocxLayout {
                 switch block {
                 case .paragraphs(let paragraphs): self.paragraph(paragraphs, in: textBlocks)
                 case .table(let table): self.table(table, in: textBlocks)
+                case .gone(let paragraphs): gone(paragraphs)
                 }
             }
         }
 
         // MARK: Paragraphs
 
+        /// Paragraphs gone in this view: nothing shown, no number counted, but each still a `LaidParagraph`, empty,
+        /// so `paragraphs` keeps one for every ordinal. Their runs are gone through for the comments they open.
+        mutating func gone(_ gone: [Paragraph]) {
+            for paragraph in gone {
+                let openAtStart = openComments
+                let start = out.length
+                paragraphStart = start
+                segments = []
+                for run in paragraph.runs { self.run(run, paragraphStyle: paragraph.style ?? document.styles.defaultParagraph) }
+                let laid = LaidParagraph(ordinal: paragraph.ordinal ?? 0, range: NSRange(location: start, length: 0),
+                                         labelLength: 0, segments: [], openComments: openAtStart)
+                if paragraph.ordinal != nil { paragraphs.append(laid) }
+                else if let key = currentNoteKey { noteLaid[key, default: []].append(laid) }
+            }
+        }
+
         /// Paragraphs laid out as one: those whose marks are gone in this view running on into the last, whose
-        /// formatting and number the whole takes (`Paragraph(joining:)`). Each is still a `LaidParagraph` of its own,
-        /// the first with the number.
+        /// formatting and number the whole takes (`Paragraph(joining:)`). Each is still a `LaidParagraph` of its own;
+        /// the number is the first's in which anything shows, and any before it, showing nothing, are empty there.
         mutating func paragraph(_ joined: [Paragraph], in textBlocks: [NSTextBlock]) {
             guard let paragraph = joined.last else { return }
             let styles = document.styles
@@ -237,10 +254,14 @@ public struct DocxLayout {
                 out.append(NSAttributedString(string: label, attributes: attributes(labelRun, change: nil, link: nil)))
             }
             let labelLength = out.length - start
+            let owner = joined.firstShowing(markup)
             var partStart = start
             for (at, part) in joined.enumerated() {
                 let openAtStart = openComments
-                paragraphStart = partStart
+                // Those before the number's owner show nothing: they're laid out (for their comments) as empty at
+                // the start, and the owner's range takes in the number.
+                if at > owner { partStart = out.length }
+                paragraphStart = at < owner ? out.length : partStart
                 segments = []
                 for (index, run) in part.runs.enumerated() {
                     let following = part.runs.dropFirst(index + 1).first ?? joined.dropFirst(at + 1).first?.runs.first
@@ -251,8 +272,9 @@ public struct DocxLayout {
                     // An empty paragraph still has its line, as tall as its mark's type.
                     out.append(NSAttributedString(string: "\n", attributes: attributes(markRun, change: nil, link: nil)))
                 }
-                let range = NSRange(location: partStart, length: out.length - partStart)
-                let label = at == 0 ? labelLength : 0
+                let range = at < owner ? NSRange(location: start, length: 0)
+                    : NSRange(location: partStart, length: out.length - partStart)
+                let label = at == owner ? labelLength : 0
                 if let ordinal = part.ordinal {
                     paragraphs.append(LaidParagraph(ordinal: ordinal, range: range, labelLength: label,
                                                     segments: segments, openComments: openAtStart))
@@ -260,7 +282,6 @@ public struct DocxLayout {
                     noteLaid[key, default: []].append(LaidParagraph(ordinal: 0, range: range, labelLength: label,
                                                                     segments: segments, openComments: openAtStart))
                 }
-                partStart = out.length
             }
             let range = NSRange(location: start, length: out.length - start)
             out.addAttribute(.paragraphStyle, value: paragraphStyle, range: range)

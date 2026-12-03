@@ -75,9 +75,32 @@ private func lines(_ document: DocxDocument, _ markup: MarkupMode) -> [String] {
         let body = clause("Before ", mark: "del") + clause("Gone", mark: "del", deleted: true) + table
             + clause("Last", mark: "del")
         let document = try Made.read(Made.docx(body: body, numbering: NumberingTests.definitions))
-        #expect(document.body.shown(.accepted).count == 3)
+        #expect(document.body.shown(.accepted).count == 4)       // a paragraph, the gone one, the table, a paragraph
         #expect(lines(document, .accepted) == ["1.\tBefore ", "2.\tIn cell", "3.\tLast"])
         #expect(lines(document, .all).count == 5)
+    }
+
+    /// Editors find a paragraph's place by its ordinal (`paragraphs[ordinal]`): in every view there's one for each,
+    /// in order, those that are gone empty, and a clause deleted whole and run on into the next has none of the number.
+    @Test func everyParagraphKeepsItsPlaceInEveryView() throws {
+        let cell = clause("In cell") + clause("Gone from cell", mark: "del", deleted: true)
+        let table = "<w:tbl><w:tblGrid><w:gridCol w:w=\"2000\"/></w:tblGrid><w:tr><w:tc>\(cell)</w:tc></w:tr></w:tbl>"
+        let body = clause("One") + clause("Two", mark: "del", deleted: true) + clause("Three") + clause("Gone", mark: "del", deleted: true)
+            + table + clause("Split ", mark: "ins") + clause("here.")
+        let document = try Made.read(Made.docx(body: body, numbering: NumberingTests.definitions))
+        for markup in MarkupMode.allCases {
+            let layout = DocxLayout(document, markup: markup)
+            #expect(layout.paragraphs.map(\.ordinal) == Array(0..<8), "\(markup)")
+        }
+        let layout = DocxLayout(document, markup: .accepted)
+        let string = layout.text.string as NSString
+        #expect(layout.paragraphs[1].range.length == 0)
+        #expect(string.substring(with: layout.paragraphs[2].range) == "2.\tThree\n")
+        #expect(layout.paragraphs[2].labelLength == 3)
+        #expect(layout.paragraphs[3].range.length == 0)
+        #expect(layout.paragraphs[5].range.length == 0)
+        #expect(lines(document, .accepted) == ["1.\tOne", "2.\tThree", "3.\tIn cell", "4.\tSplit ", "5.\there."])
+        #expect(lines(document, .original).last == "7.\tSplit here.")
     }
 
     @Test func joiningKeepsTheLastsFormattingAndTheFirstsOrdinal() {

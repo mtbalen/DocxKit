@@ -1,18 +1,13 @@
 import Foundation
 
-/// An element of a Word part. Foundation's XML tree is the one kind today; the rules in `Walk` are written against
-/// this, so another way of reading the XML (a scan of the bytes, say, to find where each paragraph lies) can follow
-/// them too.
+/// An element of a Word part. Another way of reading the XML can follow the same rules
+/// as the reader for which paragraphs and runs to visit.
 protocol WordNode {
     associatedtype Node: WordNode where Node.Node == Node
     var localName: String? { get }
     /// In Word's main namespace.
     var isWord: Bool { get }
     var elements: [Node] { get }
-}
-
-extension XMLElement: WordNode {
-    typealias Node = XMLElement
 }
 
 /// The one set of rules for what's a paragraph of the body and what's a run of a paragraph, and in what order, so that

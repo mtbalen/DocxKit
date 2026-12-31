@@ -1,4 +1,6 @@
+#if canImport(AppKit)
 import AppKit
+#endif
 import Foundation
 import Testing
 @testable import DocxKit
@@ -134,7 +136,7 @@ private extension ZipFile {
         #expect(paragraph.runs.last?.link == "https://www.legislation.gov.uk/")
     }
 
-    @Test func tablesKeepTheirGridSpansAndMerges() throws {
+    @Test @MainActor func tablesKeepTheirGridSpansAndMerges() throws {
         let body = """
             <w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/><w:tblBorders><w:top w:val="single"/></w:tblBorders></w:tblPr>\
             <w:tblGrid><w:gridCol w:w="2000"/><w:gridCol w:w="3000"/><w:gridCol w:w="4000"/></w:tblGrid>\
@@ -150,14 +152,16 @@ private extension ZipFile {
         #expect(table.rows[0].cells.map(\.span) == [1, 2])
         #expect(table.rows[0].cells[0].merge == .starts && table.rows[1].cells[0].merge == .continues)
         #expect(table.rows[0].cells[1].shading == "D9D9D9")
+        #if canImport(AppKit)
         let layout = DocxLayout(document)
         #expect(layout.text.string.contains("A\nB\n"))
         let style = layout.text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
         let block = style?.textBlocks.first as? NSTextTableBlock
         #expect(block?.rowSpan == 2)
+        #endif
     }
 
-    @Test func commentsThreadAndResolve() throws {
+    @Test @MainActor func commentsThreadAndResolve() throws {
         let comments = """
             <w:comment w:id="1" w:author="Philip Cerles" w:initials="PC" w:date="2026-11-17T09:13:00Z">\
             <w:p w14:paraId="0A000001"><w:r><w:t>Can you explain each section?</w:t></w:r></w:p></w:comment>\
@@ -178,11 +182,13 @@ private extension ZipFile {
         #expect(document.comments[1].parent == "1")
         #expect(document.comments[1].text == "Yes:\n(a) is the first sale.")
         #expect(document.comments[1].paragraphID == "0A000003")
+        #if canImport(AppKit)
         let layout = DocxLayout(document)
         let range = try #require(layout.commentRanges["1"])
         #expect((layout.text.string as NSString).substring(with: range) == "Closing; Delivery.")
         #expect(layout.text.attribute(DocxLayout.commentKey, at: range.location, effectiveRange: nil) as? [String] == ["1"])
         #expect(layout.text.attribute(DocxLayout.commentKey, at: range.upperBound + 2, effectiveRange: nil) == nil)
+        #endif
     }
 
     /// Tables nested thousands deep (a fuzzed file of Apache POI's nests 5,000) once overflowed the stack of any
@@ -198,7 +204,7 @@ private extension ZipFile {
 
     /// Past 32 tables deep, a table's paragraphs are read as its cell's, without recursion, in the same order and
     /// with the same ordinals as Walk gives.
-    @Test func tablesNestedDeepAreReadAsParagraphs() throws {
+    @Test @MainActor func tablesNestedDeepAreReadAsParagraphs() throws {
         let depth = 100
         var body = ""
         for level in 0..<depth { body += "<w:tbl><w:tr><w:tc>" + Made.p("Level \(level)") }
@@ -210,7 +216,9 @@ private extension ZipFile {
         #expect(all.compactMap(\.ordinal) == Array(0..<all.count))
         let root = try DocxReader.xml(Data("<w:document \(Made.ns)><w:body>\(body)</w:body></w:document>".utf8))
         #expect(Walk.paragraphs(in: try #require(root.w("body"))).count == all.count)
+        #if canImport(AppKit)
         #expect(DocxLayout(document).text.length > 0)
+        #endif
     }
 
     @Test func nestingIsCountedFromTheTags() {
@@ -231,11 +239,13 @@ private extension ZipFile {
         }
     }
 
-    @Test func pageSizeAndMarginsComeFromTheSection() throws {
+    @Test @MainActor func pageSizeAndMarginsComeFromTheSection() throws {
         let body = Made.p("x") + "<w:sectPr><w:pgSz w:w=\"12240\" w:h=\"15840\"/><w:pgMar w:top=\"1440\" w:right=\"1800\" w:bottom=\"1440\" w:left=\"1800\"/></w:sectPr>"
         let document = try Made.read(Made.docx(body: body))
         #expect(document.page == Page(width: 12240, height: 15840, top: 1440, bottom: 1440, left: 1800, right: 1800))
+        #if canImport(AppKit)
         #expect(DocxLayout.textWidth(document.page) == 432)
+        #endif
     }
 }
 
@@ -258,7 +268,7 @@ private extension ZipFile {
         <w:num w:numId="4"><w:abstractNumId w:val="2"/></w:num>
         """
 
-    @Test func labelsCountAsWordCounts() throws {
+    @Test @MainActor func labelsCountAsWordCounts() throws {
         let body = [Made.p("Intro", numbering: ("1", 0)), Made.p("Sub", numbering: ("1", 1)),
                     Made.p("Item", numbering: ("1", 2)), Made.p("Item", numbering: ("1", 2)),
                     Made.p("Deeper", numbering: ("1", 3)), Made.p("Item", numbering: ("1", 2)),
@@ -267,9 +277,14 @@ private extension ZipFile {
                     Made.p("Legal", numbering: ("4", 0)), Made.p("Legal", numbering: ("4", 1)),
                     Made.p("None", numbering: ("0", 0))].joined()
         let document = try Made.read(Made.docx(body: body, numbering: Self.definitions))
+        var counter = NumberingCounter(document.numbering)
+        let labels = Made.paragraphs(document.body).compactMap { $0.properties.numbering.flatMap { counter.next($0)?.label } }
+        #expect(labels == ["1.", "1.1", "(a)", "(b)", "(i)", "(c)", "2.", "2.1", "•", "5.", "I", "1.1"])
+        #if canImport(AppKit)
         let lines = DocxLayout(document).text.string.split(separator: "\n").map(String.init)
         #expect(lines == ["1.\tIntro", "1.1\tSub", "(a)\tItem", "(b)\tItem", "(i)\tDeeper", "(c)\tItem",
                           "2.\tNext", "2.1\tSub", "•\tBullet", "5.\tRestarted", "I\tLegal", "1.1\tLegal", "None"])
+        #endif
     }
 
     /// Lists made from one definition count on together even when one gives a level its own look; only a
@@ -293,13 +308,15 @@ private extension ZipFile {
         #expect(labels == ["1", "B", "C", "4", "7"])
     }
 
-    @Test func hangingNumbersTabToTheText() throws {
+    #if canImport(AppKit)
+    @Test @MainActor func hangingNumbersTabToTheText() throws {
         let document = try Made.read(Made.docx(body: Made.p("Intro", numbering: ("1", 0)), numbering: Self.definitions))
         let style = try #require(DocxLayout(document).text.attribute(.paragraphStyle, at: 0, effectiveRange: nil)
             as? NSParagraphStyle)
         #expect(style.headIndent == 36 && style.firstLineHeadIndent == 0)
         #expect(style.tabStops.first?.location == 36)
     }
+    #endif
 
     @Test func formats() {
         #expect(Numbering.format(4, "upperRoman") == "IV")
@@ -312,7 +329,8 @@ private extension ZipFile {
     }
 }
 
-@Suite struct LayoutTests {
+#if canImport(AppKit)
+@Suite @MainActor struct LayoutTests {
     static let body = """
         <w:p><w:r><w:t xml:space="preserve">The shares [up to </w:t></w:r>\
         <w:del w:id="1" w:author="Alice" w:date="2026-11-17T09:13:00Z"><w:r><w:delText>______</w:delText></w:r></w:del>\
@@ -362,7 +380,7 @@ private extension ZipFile {
     }
 }
 
-@Suite struct NotesApartTests {
+@Suite @MainActor struct NotesApartTests {
     @Test func theBodyAndEachNoteAreToHandSeparately() throws {
         let document = try Made.read(Made.docx(body: LayoutTests.body, footnotes: LayoutTests.footnotes))
         let layout = DocxLayout(document)
@@ -370,3 +388,4 @@ private extension ZipFile {
         #expect(layout.notes["f2"]?.string == "1 New October 2025.\n")
     }
 }
+#endif

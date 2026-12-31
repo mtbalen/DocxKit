@@ -1,3 +1,4 @@
+#if canImport(AppKit)
 import AppKit
 
 /// A body paragraph as laid out: where its text is, how much of it is its number, and where each piece of the rest
@@ -629,3 +630,4 @@ public struct DocxLayout {
         }
     }
 }
+#endif

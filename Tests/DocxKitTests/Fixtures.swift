@@ -59,8 +59,7 @@ enum Made {
     /// Real Word files kept with the tests, for reading and round trips: `Sample.docx` was written by macOS's own
     /// converter (`textutil`) from a short HTML page.
     static var realFiles: [URL] {
-        let here = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures")
-        return ["Sample.docx"].map { here.appendingPathComponent($0) }
+        [Bundle.module.url(forResource: "Sample", withExtension: "docx")!]
     }
 
     static func paragraphs(_ blocks: [Block]) -> [Paragraph] {

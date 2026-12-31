@@ -116,10 +116,10 @@ public struct DocxReader {
         let root = try xml(data)
         var out: [String: Relationship] = [:]
         for element in root.elements where element.localName == "Relationship" {
-            guard let id = element.attribute(forName: "Id")?.stringValue,
-                  let type = element.attribute(forName: "Type")?.stringValue,
-                  let target = element.attribute(forName: "Target")?.stringValue else { continue }
-            let external = element.attribute(forName: "TargetMode")?.stringValue == "External"
+            guard let id = element.attribute("Id"),
+                  let type = element.attribute("Type"),
+                  let target = element.attribute("Target") else { continue }
+            let external = element.attribute("TargetMode") == "External"
             out[id] = Relationship(type: type, target: external ? target : resolve(target, from: folder),
                                    external: external)
         }
@@ -137,25 +137,29 @@ public struct DocxReader {
     }
 
     /// Parsed with no DTD: Word never writes one, so a document carrying one (entities, external or not) is refused.
-    static func xml(_ data: Data) throws -> XMLElement {
-        guard data.range(of: Data("<!DOCTYPE".utf8)) == nil else {
+    static func xml(_ data: Data) throws -> WordElement {
+        // Check markup in UTF-8 even for a UTF-16 part. Give XMLParser the original bytes
+        // so that the encoding declaration still agrees with them.
+        let markup: Data
+        if data.starts(with: [0xff, 0xfe]) || data.starts(with: [0xfe, 0xff]) {
+            guard let xml = String(data: data, encoding: .utf16) else {
+                throw DocxError.unreadable("a part isn't well-formed XML")
+            }
+            markup = Data(xml.utf8)
+        } else {
+            markup = data
+        }
+        guard !markup.prefix(4).contains(0) else { throw DocxError.unreadable("unknown XML encoding") }
+        guard markup.range(of: Data("<!DOCTYPE".utf8)) == nil else {
             throw DocxError.unreadable("a part declares a DTD, which Word documents never do")
         }
-        guard nesting(of: data) <= maxNesting else {
+        guard nesting(of: markup) <= maxNesting else {
             throw DocxError.unreadable("its parts are nested far deeper than any document's")
         }
-        let document: XMLDocument
-        do {
-            document = try XMLDocument(data: XMLText.protect(data),
-                                       options: [.nodePreserveWhitespace, .nodeLoadExternalEntitiesNever])
-        } catch {
-            throw DocxError.unreadable("a part isn't well-formed XML")
-        }
-        guard let root = document.rootElement() else { throw DocxError.unreadable("a part is empty") }
-        return root
+        return try WordElement.read(data)
     }
 
-    /// How deep a part's elements may nest. Foundation's XML tree builds and frees itself by recursion, so a hostile
+    /// How deep a part's elements may nest. The XML tree and the reader's walks use recursion, so a hostile
     /// part nested thousands deep overflows the stack of any thread but the main one (a fuzzed file of Apache POI's
     /// nests tables 5,000 deep). Real documents stay far below this: libxml2's own default limit is 256.
     static let maxNesting = 512
@@ -202,7 +206,7 @@ public struct DocxReader {
         relationships.values.first(where: { $0.type.hasSuffix(suffix) && !$0.external })?.target
     }
 
-    mutating func part(ofType suffix: String) throws -> XMLElement? {
+    mutating func part(ofType suffix: String) throws -> WordElement? {
         guard let target = partName(ofType: suffix), let data = try data(target) else { return nil }
         return try Self.xml(data)
     }
@@ -214,9 +218,9 @@ public struct DocxReader {
         hyperlinks = relationships.compactMapValues { $0.type.hasSuffix("/hyperlink") ? $0.target : nil }
         if let theme = try part(ofType: "/theme") {
             document.majorFont = theme.descendants("majorFont").first?.descendants("latin").first?
-                .attribute(forName: "typeface")?.stringValue
+                .attribute("typeface")
             document.minorFont = theme.descendants("minorFont").first?.descendants("latin").first?
-                .attribute(forName: "typeface")?.stringValue
+                .attribute("typeface")
         }
         if let styles = try part(ofType: "/styles") { document.styles = readStyles(styles) }
         if let numbering = try part(ofType: "/numbering") {
@@ -251,7 +255,7 @@ public struct DocxReader {
         return document
     }
 
-    mutating func blocks(in container: XMLElement, page: inout Page?) -> [Block] {
+    mutating func blocks(in container: WordElement, page: inout Page?) -> [Block] {
         var out: [Block] = []
         // Walk's order, which the scan of the file follows to find each paragraph's bytes.
         for element in Walk.blocks(in: container) {
@@ -275,9 +279,9 @@ public struct DocxReader {
     }
 
     /// The paragraphs of a table and of every table inside it, in reading order, read without recursion.
-    mutating func flattened(_ table: XMLElement) -> [Block] {
+    mutating func flattened(_ table: WordElement) -> [Block] {
         var out: [Block] = []
-        var pending: [XMLElement] = Walk.tableBlocks(table).reversed()
+        var pending: [WordElement] = Walk.tableBlocks(table).reversed()
         while let element = pending.popLast() {
             switch element.localName {
             case "p": out.append(.paragraph(paragraph(element)))
@@ -288,7 +292,7 @@ public struct DocxReader {
         return out
     }
 
-    static func page(_ section: XMLElement) -> Page {
+    static func page(_ section: WordElement) -> Page {
         var page = Page()
         if let size = section.w("pgSz") {
             page.width = size.int("w") ?? page.width
@@ -305,7 +309,7 @@ public struct DocxReader {
         return page
     }
 
-    mutating func paragraph(_ element: XMLElement) -> Paragraph {
+    mutating func paragraph(_ element: WordElement) -> Paragraph {
         var paragraph = Paragraph()
         paragraph.ordinal = ordinal
         if let at = ordinal { ordinal = at + 1 }
@@ -327,7 +331,7 @@ public struct DocxReader {
     }
 
     /// One paragraph read again after an edit, as `ordinal` of the body.
-    mutating func paragraph(_ element: XMLElement, ordinal: Int) -> Paragraph {
+    mutating func paragraph(_ element: WordElement, ordinal: Int) -> Paragraph {
         self.ordinal = ordinal
         defer { self.ordinal = nil }
         fields = []
@@ -335,12 +339,12 @@ public struct DocxReader {
     }
 
     /// The runs in a paragraph or in what holds runs inside one (a change, a hyperlink, a content control, a field).
-    mutating func inlines(in container: XMLElement, change: Change?, link: String?, into runs: inout [Run]) {
+    mutating func inlines(in container: WordElement, change: Change?, link: String?, into runs: inout [Run]) {
         for element in container.elements {
             guard element.isWord else {
                 // Equations: their text, plainly.
                 if element.localName == "oMath" || element.localName == "oMathPara" {
-                    let text = XMLText.restore(element.descendants("t").compactMap(\.stringValue).joined())
+                    let text = element.descendants("t").map(\.text).joined()
                     if !text.isEmpty { runs.append(Run(.text(text), change: change, link: link)) }
                 }
                 continue
@@ -376,7 +380,7 @@ public struct DocxReader {
         }
     }
 
-    mutating func run(_ element: XMLElement, change: Change?, link: String?, into runs: inout [Run]) {
+    mutating func run(_ element: WordElement, change: Change?, link: String?, into runs: inout [Run]) {
         let properties = element.w("rPr").map(Self.runProperties) ?? RunProperties()
         var at = 0
         func add(_ kind: Run.Kind) {
@@ -394,7 +398,7 @@ public struct DocxReader {
                 continue
             }
             switch child.localName {
-            case "t", "delText": add(.text(XMLText.restore(child.stringValue ?? "")))
+            case "t", "delText": add(.text(child.text))
             case "tab", "ptab": add(.tab)
             case "br": add(child.attr("type") == "page" ? .pageBreak : .lineBreak)
             case "cr": add(.lineBreak)
@@ -410,7 +414,7 @@ public struct DocxReader {
             case "drawing", "pict", "object": add(.picture)
             case "instrText":
                 if let last = fields.indices.last, !fields[last].inResult {
-                    fields[last].instruction += XMLText.restore(child.stringValue ?? "")
+                    fields[last].instruction += child.text
                 }
             case "fldChar":
                 switch child.attr("fldCharType") {
@@ -431,11 +435,11 @@ public struct DocxReader {
         }
     }
 
-    static func change(_ kind: Change.Kind, _ element: XMLElement) -> Change {
+    static func change(_ kind: Change.Kind, _ element: WordElement) -> Change {
         Change(kind, author: element.attr("author") ?? "Unknown", date: element.attr("date"))
     }
 
-    mutating func table(_ element: XMLElement) -> Table {
+    mutating func table(_ element: WordElement) -> Table {
         var table = Table()
         if let properties = element.w("tblPr") {
             table.style = properties.w("tblStyle")?.attr("val")
@@ -472,7 +476,7 @@ public struct DocxReader {
     }
 
     /// Whether borders say there are lines (any edge drawn), or nil when they say nothing.
-    static func borders(_ element: XMLElement) -> Bool? {
+    static func borders(_ element: WordElement) -> Bool? {
         let edges = element.elements.filter(\.isWord)
         guard !edges.isEmpty else { return nil }
         return edges.contains { !["nil", "none"].contains($0.attr("val") ?? "nil") }
@@ -480,7 +484,7 @@ public struct DocxReader {
 
     // MARK: Formatting
 
-    static func paragraphProperties(_ element: XMLElement) -> ParagraphProperties {
+    static func paragraphProperties(_ element: WordElement) -> ParagraphProperties {
         var out = ParagraphProperties()
         if let value = element.w("jc")?.attr("val") {
             out.alignment = switch value {
@@ -528,7 +532,7 @@ public struct DocxReader {
         return out
     }
 
-    static func runProperties(_ element: XMLElement) -> RunProperties {
+    static func runProperties(_ element: WordElement) -> RunProperties {
         var out = RunProperties()
         out.style = element.w("rStyle")?.attr("val")
         out.bold = element.w("b").map(on)
@@ -552,13 +556,13 @@ public struct DocxReader {
     }
 
     /// An on/off property: there with no value, or "1", "true", "on", is on.
-    static func on(_ element: XMLElement) -> Bool {
+    static func on(_ element: WordElement) -> Bool {
         !["0", "false", "off"].contains(element.attr("val") ?? "1")
     }
 
     // MARK: Styles, numbering, comments
 
-    func readStyles(_ root: XMLElement) -> Styles {
+    func readStyles(_ root: WordElement) -> Styles {
         var styles = Styles()
         if let defaults = root.w("docDefaults") {
             if let run = defaults.w("rPrDefault")?.w("rPr") { styles.runDefaults = Self.runProperties(run) }
@@ -584,7 +588,7 @@ public struct DocxReader {
         return styles
     }
 
-    func readNumbering(_ root: XMLElement, styles: Styles) -> Numbering {
+    func readNumbering(_ root: WordElement, styles: Styles) -> Numbering {
         var numbering = Numbering()
         var links: [String: String] = [:]
         for abstract in root.ws("abstractNum") {
@@ -617,7 +621,7 @@ public struct DocxReader {
         return numbering
     }
 
-    static func level(_ element: XMLElement) -> Numbering.Level {
+    static func level(_ element: WordElement) -> Numbering.Level {
         var level = Numbering.Level()
         // Word takes 0 to 32,767; a letter format writes a number past 26 as a letter repeated (AA…), so a start
         // in the billions would make every label as long.
@@ -632,19 +636,19 @@ public struct DocxReader {
         return level
     }
 
-    func readComments(_ root: XMLElement, extended: XMLElement?) -> [Comment] {
+    func readComments(_ root: WordElement, extended: WordElement?) -> [Comment] {
         var comments: [Comment] = []
         for element in root.ws("comment") {
             guard let id = element.attr("id") else { continue }
             let paragraphs = element.elements.filter { $0.isWord && $0.localName == "p" }
             let text = paragraphs.map { paragraph in
-                XMLText.restore(paragraph.descendants("t").filter(\.isWord).compactMap(\.stringValue).joined())
+                paragraph.descendants("t").filter(\.isWord).map(\.text).joined()
             }.joined(separator: "\n")
             var comment = Comment(id: id, author: element.attr("author") ?? "Unknown",
                                   text: text.trimmingCharacters(in: .whitespacesAndNewlines))
             comment.initials = element.attr("initials")
             comment.date = element.attr("date")
-            comment.paragraphID = paragraphs.last?.attribute(forLocalName: "paraId", uri: Self.w14)?.stringValue
+            comment.paragraphID = paragraphs.last?.attribute("paraId", uri: Self.w14)
             comments.append(comment)
         }
         guard let extended else { return comments }
@@ -653,13 +657,13 @@ public struct DocxReader {
             if let paragraph = comment.paragraphID { byParagraph[paragraph] = at }
         }
         for element in extended.elements where element.localName == "commentEx" {
-            guard let paragraph = element.attribute(forLocalName: "paraId", uri: Self.w15)?.stringValue,
+            guard let paragraph = element.attribute("paraId", uri: Self.w15),
                   let at = byParagraph[paragraph] else { continue }
-            if let parent = element.attribute(forLocalName: "paraIdParent", uri: Self.w15)?.stringValue,
+            if let parent = element.attribute("paraIdParent", uri: Self.w15),
                let parentAt = byParagraph[parent] {
                 comments[at].parent = comments[parentAt].id
             }
-            comments[at].done = ["1", "true"].contains(element.attribute(forLocalName: "done", uri: Self.w15)?.stringValue ?? "")
+            comments[at].done = ["1", "true"].contains(element.attribute("done", uri: Self.w15) ?? "")
         }
         return comments
     }
@@ -667,23 +671,21 @@ public struct DocxReader {
 
 // MARK: XML
 
-extension XMLElement {
-    var elements: [XMLElement] { children?.compactMap { $0 as? XMLElement } ?? [] }
-
+extension WordElement {
     var isWord: Bool { uri.map(DocxReader.wordNamespaces.contains) ?? false }
 
     /// The first child in Word's namespace with this name.
-    func w(_ name: String) -> XMLElement? {
-        children?.first { ($0 as? XMLElement)?.isWord == true && $0.localName == name } as? XMLElement
+    func w(_ name: String) -> WordElement? {
+        elements.first { $0.isWord && $0.localName == name }
     }
 
-    func ws(_ name: String) -> [XMLElement] {
+    func ws(_ name: String) -> [WordElement] {
         elements.filter { $0.isWord && $0.localName == name }
     }
 
     /// Every element below with this name, in any namespace.
-    func descendants(_ name: String) -> [XMLElement] {
-        var out: [XMLElement] = []
+    func descendants(_ name: String) -> [WordElement] {
+        var out: [WordElement] = []
         for child in elements {
             if child.localName == name { out.append(child) }
             out += child.descendants(name)
@@ -694,12 +696,12 @@ extension XMLElement {
     /// A Word attribute (w:val, …), or one with no namespace by that name.
     func attr(_ name: String, namespaces: [String]? = nil) -> String? {
         for namespace in namespaces ?? Array(DocxReader.wordNamespaces) {
-            if let value = attribute(forLocalName: name, uri: namespace)?.stringValue { return value }
+            if let value = attribute(name, uri: namespace) { return value }
         }
-        return attribute(forName: name)?.stringValue
+        return attribute(name)
     }
 
-    /// An attribute as a whole number, or nil when it isn't one or is beyond `XMLElement.largestInt` either way (no
+    /// An attribute as a whole number, or nil when it isn't one or is beyond `WordElement.largestInt` either way (no
     /// length, size or count in a real document comes near it; one that does would overflow what's worked out from it).
     func int(_ name: String = "val") -> Int? {
         guard let text = attr(name) else { return nil }

@@ -1,7 +1,7 @@
 # DocxKit
 
-Word documents (.docx) read in Swift and laid out for AppKit's text system, with no outside libraries: the zip, the
-XML, Word's styles and numbering, and the text as Word shows it.
+Read Word documents (.docx) in Swift on macOS, iPhone and iPad, with no outside libraries. On the Mac,
+DocxKit also lays out documents for AppKit's text system.
 
 - **Reads** the body, tables (grid spans and merged cells), footnotes and endnotes, comments and their threads,
   tracked insertions and deletions with their authors and dates (paragraph marks' too: paragraphs whose marks go are
@@ -21,9 +21,11 @@ XML, Word's styles and numbering, and the text as Word shows it.
 changes in each author's colour, a comment's text shaded, a table and a footnote. Table borders are drawn in black
 whatever colour the document gives them.*
 
-macOS 14 or later: it reads XML with Foundation's `XMLDocument` and lays out with AppKit.
+The reader works on macOS 14 and iOS 16 or later, including iPadOS. `DocxLayout` requires AppKit.
 
 ## Using it
+
+Version 0.2.1 supports macOS. For iOS, select a revision containing the shared reader.
 
 ```swift
 // Package.swift
@@ -31,17 +33,19 @@ macOS 14 or later: it reads XML with Foundation's `XMLDocument` and lays out wit
 ```
 
 ```swift
-import AppKit
 import DocxKit
 
 let document = try DocxReader.read(url)
 
-// What it says: each paragraph's text, with its style.
+// Top-level paragraphs, including text marked for deletion.
 for case .paragraph(let paragraph) in document.body {
     print(paragraph.style ?? "-", paragraph.text)
 }
+```
 
-// Laid out for an NSTextView, with tracked changes accepted.
+On macOS, use AppKit to display the document in an `NSTextView` with tracked changes accepted.
+
+```swift
 let layout = DocxLayout(document, markup: .accepted)
 textView.textStorage?.setAttributedString(layout.text)
 ```
@@ -54,14 +58,13 @@ that isn't a Word document, or is damaged, throws `DocxError.unreadable` with th
 A .docx comes from anywhere, so the zip and XML are read with care: names that would leave the package are refused,
 a member claiming to be huge isn't unpacked, each member's checksum is checked, XML with a DOCTYPE is refused
 (no entities, so no entity expansion), and a part nested far deeper than any document's (over 512 levels) is refused
-before it's parsed, as Foundation's XML tree builds and frees itself by recursion. Tables more than 32 deep are read
-as their cells' paragraphs, without recursion. So reading is safe off the main thread, in a `Task`, too.
+before the reader builds its tree. Tables more than 32 deep are read as their cells' paragraphs, without recursion.
+Reading can run off the main thread in a `Task`. Keep AppKit layout on the main actor.
 
 ## Notes on Word's XML
 
-- Foundation's XML parser drops a text node of nothing but white space, whatever it's asked. Word writes such runs
-  often (a space between a bold word and the next), so the spaces inside text elements are swapped for private-use
-  stand-ins, one for one, before parsing and swapped back after (`XMLText`).
+- Both platforms use Foundation's `XMLParser`. The reader keeps runs made entirely of white space, such
+  as a space between a bold word and the next, and resolves Word's XML names by namespace.
 - What counts as a paragraph of the body, and in what order, is one set of rules (`Walk`), so that anything else
   walking the document the same way agrees on what paragraph *n* is.
 
@@ -72,7 +75,7 @@ swift test
 ```
 
 The tests make their Word documents in code (`Tests/DocxKitTests/Fixtures.swift`), plus one real file written by
-macOS's converter. Swift Testing, not XCTest.
+macOS's converter. The reader tests also run on iPhone and iPad simulators in Xcode. The layout tests run on the Mac.
 
 ## Licence
 

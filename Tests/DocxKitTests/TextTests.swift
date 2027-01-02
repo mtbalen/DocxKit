@@ -139,3 +139,41 @@ private func run(_ text: String) -> String { "<w:r><w:t xml:space=\"preserve\">\
         #expect(try paragraph(run("Q1") + equation(m("2+2=4")) + run("5")).text == "Q12+2=45")
     }
 }
+
+@Suite struct ExtendedSymbolTests {
+    private func alternates(_ choice: String, _ fallback: String) -> String {
+        """
+        <w:r><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">\
+        <mc:Choice Requires="w16se" xmlns:w16se="http://schemas.microsoft.com/office/word/2015/wordml/symex">\(choice)</mc:Choice>\
+        <mc:Fallback>\(fallback)</mc:Fallback></mc:AlternateContent></w:r>
+        """
+    }
+
+    @Test func anEmojiIsItsCharacter() throws {
+        let smile = alternates("<w16se:symEx w16se:font=\"Segoe UI Emoji\" w16se:char=\"1F60A\"/>", "<w:t>😊</w:t>")
+        let document = try Made.read(Made.docx(body: "<w:p>\(run("Hi "))\(smile)\(run("!"))</w:p>"))
+        let paragraph = Made.paragraphs(document.body)[0]
+        #expect(paragraph.runs.map(\.kind) == [.text("Hi "), .text("😊"), .text("!")])
+        #expect(paragraph.runs.map(\.atom) == [0, 1, 2])
+        // Its place is known, but it isn't text that can be edited a character at a time.
+        let laid = DocxLayout(document, markup: .all)
+        #expect(laid.text.string == "Hi 😊!\n")
+        #expect(laid.paragraphs[0].segments.map(\.isText) == [true, false, true])
+    }
+
+    /// Word writes some with no alternative, and some in a symbol font.
+    @Test func aCodeAloneIsReadToo() throws {
+        func symbol(_ code: String, _ font: String) -> String {
+            "<w:r><w16se:symEx xmlns:w16se=\"http://schemas.microsoft.com/office/word/2015/wordml/symex\" w16se:font=\"\(font)\" w16se:char=\"\(code)\"/></w:r>"
+        }
+        #expect(try paragraph(run("x = ") + symbol("0001D7D8", "Cambria Math")).text == "x = 𝟘")
+        #expect(try paragraph(symbol("0000F0B3", "Symbol")).text == "≥")
+        #expect(try paragraph(symbol("000000A9", "Segoe UI Emoji")).text == "©")
+        #expect(try paragraph(symbol("00110000", "Symbol") + symbol("", "Symbol") + symbol("00000000", "Symbol")).text == "")
+    }
+
+    @Test func otherAlternateContentIsStillAPicture() throws {
+        #expect(try paragraph(alternates("<w:drawing/>", "<w:pict/>")).runs.map(\.kind) == [.picture])
+        #expect(try paragraph(alternates("<w16se:symEx w16se:char=\"D800\"/>", "")).runs.map(\.kind) == [.picture])
+    }
+}

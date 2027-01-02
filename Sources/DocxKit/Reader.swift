@@ -19,6 +19,7 @@ public struct DocxReader {
                                               "http://purl.oclc.org/ooxml/wordprocessingml/main"]
     static let w14 = "http://schemas.microsoft.com/office/word/2010/wordml"
     static let w15 = "http://schemas.microsoft.com/office/word/2012/wordml"
+    static let w16se = "http://schemas.microsoft.com/office/word/2015/wordml/symex"
     static let mathNamespaces = ["http://schemas.openxmlformats.org/officeDocument/2006/math",
                                  "http://purl.oclc.org/ooxml/officeDocument/math"]
     static let relationshipNamespaces = ["http://schemas.openxmlformats.org/officeDocument/2006/relationships",
@@ -400,19 +401,21 @@ public struct DocxReader {
     mutating func run(_ element: XMLElement, change: Change?, link: String?, into runs: inout [Run]) {
         let properties = element.w("rPr").map(Self.runProperties) ?? RunProperties()
         var at = 0
-        func add(_ kind: Run.Kind, isSymbol: Bool = false) {
+        func add(_ kind: Run.Kind, isSymbol: Bool = false, isInsideAtom: Bool = false) {
             // Text in a field's instructions (between its start and its result) isn't shown.
             if inInstruction, kind != .noteMark { return }
             var made = Run(kind, properties: properties, change: change, link: link)
             made.atom = at
             made.isSymbol = isSymbol
+            made.isInsideAtom = isInsideAtom
             runs.append(made)
         }
         for child in Walk.contents(of: element) {
             at = atom
             atom += 1
             guard child.isWord else {
-                if child.localName == "AlternateContent" { add(.picture) }
+                if let symbol = child.extendedSymbol { add(.text(symbol), isSymbol: true, isInsideAtom: true) }
+                else if child.localName == "AlternateContent" { add(.picture) }
                 continue
             }
             switch child.localName {
@@ -424,8 +427,7 @@ public struct DocxReader {
             case "sym":
                 if let code = child.attr("char").flatMap({ UInt32($0, radix: 16) }),
                    let scalar = UnicodeScalar(code < 0x100 ? code + 0xF000 : code) {
-                    let known = child.attr("font")?.lowercased() == "symbol" ? SymbolFont.character(scalar.value) : nil
-                    add(.text(known ?? Numbering.bullet(String(scalar))), isSymbol: true)
+                    add(.text(Self.symbol(scalar, font: child.attr("font"))), isSymbol: true)
                 }
             case "footnoteReference": if let id = child.attr("id") { add(.footnote(id)) }
             case "endnoteReference": if let id = child.attr("id") { add(.endnote(id)) }
@@ -452,6 +454,12 @@ public struct DocxReader {
             default: break
             }
         }
+    }
+
+    /// What an inserted symbol shows: the character its font has for a code of its own (F000 to F0FF), or `scalar` itself.
+    static func symbol(_ scalar: UnicodeScalar, font: String?) -> String {
+        let known = font?.lowercased() == "symbol" ? SymbolFont.character(scalar.value) : nil
+        return known ?? Numbering.bullet(String(scalar))
     }
 
     static func change(_ kind: Change.Kind, _ element: XMLElement) -> Change {
@@ -712,6 +720,21 @@ extension XMLElement {
             out += child.descendants(name)
         }
         return out
+    }
+
+    /// What a symbol written the newer way shows (w16se:symEx, whose code can be past FFFF: an emoji's), or nil when this
+    /// isn't one. Word puts it in alternate content, with the character as text for readers that don't know it. Its code
+    /// is a character's (00A9 is ©), unless it's one of a symbol font's own.
+    var extendedSymbol: String? {
+        if localName == "AlternateContent" {
+            guard let choice = elements.first(where: { $0.localName == "Choice" }), choice.elements.count == 1,
+                  choice.elements[0].localName == "symEx" else { return nil }
+            return choice.elements[0].extendedSymbol
+        }
+        guard localName == "symEx", uri == DocxReader.w16se,
+              let code = attr("char", namespaces: [DocxReader.w16se]).flatMap({ UInt32($0, radix: 16) }), code >= 0x20,
+              let scalar = UnicodeScalar(code) else { return nil }
+        return DocxReader.symbol(scalar, font: attr("font", namespaces: [DocxReader.w16se]))
     }
 
     /// A Word attribute (w:val, …), or one with no namespace by that name.

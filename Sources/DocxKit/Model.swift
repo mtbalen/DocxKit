@@ -207,7 +207,8 @@ public struct Run: Sendable {
     public var atom: Int?
     /// Whether it's an inserted symbol, which capitals leave as it is (µ isn't the capital Μ).
     var isSymbol = false
-    /// Whether its text is that of something inside its atom (an emoji's code), and not the atom's own.
+    /// Whether its text is that of something inside its atom (an emoji's code, or the text under a ruby's
+    /// reading), and not the atom's own.
     var isInsideAtom = false
     /// The address of a hyperlink it's in.
     public var link: String?

@@ -177,3 +177,37 @@ private func run(_ text: String) -> String { "<w:r><w:t xml:space=\"preserve\">\
         #expect(try paragraph(alternates("<w16se:symEx w16se:char=\"D800\"/>", "")).runs.map(\.kind) == [.picture])
     }
 }
+
+@Suite struct RubyTests {
+    private func ruby(_ reading: String, _ base: String) -> String {
+        "<w:r><w:ruby><w:rubyPr><w:lid w:val=\"ja-JP\"/></w:rubyPr><w:rt>\(run(reading))</w:rt><w:rubyBase>\(base)</w:rubyBase></w:ruby></w:r>"
+    }
+
+    @Test func textWithAReadingOverItIsTheText() throws {
+        let document = try Made.read(Made.docx(body: "<w:p>\(ruby("とう", run("東")))\(ruby("きょう", run("京")))\(run("に行く"))</w:p>"))
+        let paragraph = Made.paragraphs(document.body)[0]
+        #expect(paragraph.text == "東京に行く")
+        #expect(paragraph.runs.map(\.atom) == [0, 1, 2])
+        // As with an emoji, its place is known, but it can't be edited a character at a time.
+        let laid = DocxLayout(document, markup: .all)
+        #expect(laid.text.string == "東京に行く\n")
+        #expect(laid.paragraphs[0].segments.map(\.isText) == [false, false, true])
+    }
+
+    @Test func itsRunsAreOneWithTheFirstsFormatting() throws {
+        let bold = "<w:r><w:rPr><w:b/></w:rPr><w:t>東</w:t></w:r>"
+        let runs = try paragraph(ruby("とうきょう", bold + run("京"))).runs
+        #expect(runs.map(\.kind) == [.text("東京")])
+        #expect(runs.first?.properties.bold == true)
+        #expect(try paragraph(ruby("とう", "")).runs.isEmpty)
+    }
+
+    @Test func deletedItShowsWhereDeletionsDo() throws {
+        let deleted = ruby("とう", "<w:r><w:delText>東</w:delText></w:r>")
+        let document = try Made.read(Made.docx(body: "<w:p><w:del w:id=\"1\" w:author=\"Alice\">\(deleted)</w:del>\(run("京"))</w:p>"))
+        #expect(DocxLayout(document, markup: .all).text.string == "東京\n")
+        #expect(DocxLayout(document, markup: .accepted).text.string == "京\n")
+        // Text deleted from inside one that's still there stays out.
+        #expect(try paragraph(ruby("とう", "<w:del w:id=\"1\"><w:r><w:delText>西</w:delText></w:r></w:del>" + run("東"))).text == "東")
+    }
+}

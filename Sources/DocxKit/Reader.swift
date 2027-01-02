@@ -401,10 +401,10 @@ public struct DocxReader {
     mutating func run(_ element: XMLElement, change: Change?, link: String?, into runs: inout [Run]) {
         let properties = element.w("rPr").map(Self.runProperties) ?? RunProperties()
         var at = 0
-        func add(_ kind: Run.Kind, isSymbol: Bool = false, isInsideAtom: Bool = false) {
+        func add(_ kind: Run.Kind, isSymbol: Bool = false, isInsideAtom: Bool = false, own: RunProperties? = nil) {
             // Text in a field's instructions (between its start and its result) isn't shown.
             if inInstruction, kind != .noteMark { return }
-            var made = Run(kind, properties: properties, change: change, link: link)
+            var made = Run(kind, properties: own?.over(properties) ?? properties, change: change, link: link)
             made.atom = at
             made.isSymbol = isSymbol
             made.isInsideAtom = isInsideAtom
@@ -428,6 +428,16 @@ public struct DocxReader {
                 if let code = child.attr("char").flatMap({ UInt32($0, radix: 16) }),
                    let scalar = UnicodeScalar(code < 0x100 ? code + 0xF000 : code) {
                     add(.text(Self.symbol(scalar, font: child.attr("font"))), isSymbol: true)
+                }
+            case "ruby":
+                // Text with its reading written over it (furigana, say): the text, without the reading. It's one atom
+                // whatever runs it's in, so it takes the formatting of the first. Deleted text is only for a deletion.
+                let base = child.w("rubyBase").map { Walk.runs(in: $0) } ?? []
+                let names: Set = change?.survivesAccepting == false ? ["t", "delText"] : ["t"]
+                let pieces = base.flatMap(\.elements).filter { $0.isWord && names.contains($0.localName ?? "") }
+                let text = XMLText.restore(pieces.compactMap(\.stringValue).joined())
+                if !text.isEmpty {
+                    add(.text(text), isInsideAtom: true, own: base.first?.w("rPr").map(Self.runProperties))
                 }
             case "footnoteReference": if let id = child.attr("id") { add(.footnote(id)) }
             case "endnoteReference": if let id = child.attr("id") { add(.endnote(id)) }

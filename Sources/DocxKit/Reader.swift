@@ -379,11 +379,12 @@ public struct DocxReader {
     mutating func run(_ element: XMLElement, change: Change?, link: String?, into runs: inout [Run]) {
         let properties = element.w("rPr").map(Self.runProperties) ?? RunProperties()
         var at = 0
-        func add(_ kind: Run.Kind) {
+        func add(_ kind: Run.Kind, isSymbol: Bool = false) {
             // Text in a field's instructions (between its start and its result) isn't shown.
             if inInstruction, kind != .noteMark { return }
             var made = Run(kind, properties: properties, change: change, link: link)
             made.atom = at
+            made.isSymbol = isSymbol
             runs.append(made)
         }
         for child in Walk.contents(of: element) {
@@ -402,7 +403,8 @@ public struct DocxReader {
             case "sym":
                 if let code = child.attr("char").flatMap({ UInt32($0, radix: 16) }),
                    let scalar = UnicodeScalar(code < 0x100 ? code + 0xF000 : code) {
-                    add(.text(Numbering.bullet(String(scalar))))
+                    let known = child.attr("font")?.lowercased() == "symbol" ? SymbolFont.character(scalar.value) : nil
+                    add(.text(known ?? Numbering.bullet(String(scalar))), isSymbol: true)
                 }
             case "footnoteReference": if let id = child.attr("id") { add(.footnote(id)) }
             case "endnoteReference": if let id = child.attr("id") { add(.endnote(id)) }

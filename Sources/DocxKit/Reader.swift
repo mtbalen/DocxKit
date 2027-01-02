@@ -19,6 +19,9 @@ public struct DocxReader {
                                               "http://purl.oclc.org/ooxml/wordprocessingml/main"]
     static let w14 = "http://schemas.microsoft.com/office/word/2010/wordml"
     static let w15 = "http://schemas.microsoft.com/office/word/2012/wordml"
+    static let w16se = "http://schemas.microsoft.com/office/word/2015/wordml/symex"
+    static let mathNamespaces = ["http://schemas.openxmlformats.org/officeDocument/2006/math",
+                                 "http://purl.oclc.org/ooxml/officeDocument/math"]
     static let relationshipNamespaces = ["http://schemas.openxmlformats.org/officeDocument/2006/relationships",
                                          "http://purl.oclc.org/ooxml/officeDocument/relationships"]
 
@@ -54,6 +57,8 @@ public struct DocxReader {
     private var atom = 0
     private var ordinal: Int?
     private var hyperlinks: [String: String] = [:]
+    /// The equations in the paragraph being read that start or end with a fraction, by their place in its runs.
+    private var fractions: [Int: EquationText] = [:]
     /// How many tables deep reading is. Past `maxTableDepth`, a table's paragraphs are read as the paragraphs of the
     /// cell it's in, without recursion: a hostile file nests tables thousands deep, which overflowed the stack of a
     /// thread that isn't the main one. Their order, and so their ordinals, are Walk's still.
@@ -322,8 +327,23 @@ public struct DocxReader {
         }
         atom = 0
         // A field left open at the end of the last paragraph (one that runs over paragraphs) is read through here too.
+        fractions = [:]
         inlines(in: element, change: nil, link: nil, into: &paragraph.runs)
+        setFractionsApart(in: &paragraph.runs)
         return paragraph
+    }
+
+    /// Puts a space between a fraction at either end of an equation and a number typed beside it, as 2 and then ½ would
+    /// be 21/2. What's beside it is what shows there once every change is accepted.
+    private func setFractionsApart(in runs: inout [Run]) {
+        guard !fractions.isEmpty else { return }
+        let shown = runs.indices.filter { !runs[$0].kind.isMarker && runs[$0].change?.survivesAccepting != false }
+        for (left, right) in Swift.zip(shown, shown.dropFirst()) {
+            guard case .text(let before) = runs[left].kind, case .text(let after) = runs[right].kind,
+                  before.last?.isNumber == true, after.first?.isNumber == true else { continue }
+            if fractions[left]?.endsWithFraction ?? false { runs[left].kind = .text(before + " ") }
+            else if fractions[right]?.startsWithFraction ?? false { runs[right].kind = .text(" " + after) }
+        }
     }
 
     /// One paragraph read again after an edit, as `ordinal` of the body.
@@ -338,10 +358,12 @@ public struct DocxReader {
     mutating func inlines(in container: XMLElement, change: Change?, link: String?, into runs: inout [Run]) {
         for element in container.elements {
             guard element.isWord else {
-                // Equations: their text, plainly.
+                // Equations: their text, plainly, with a fraction's line as a slash.
                 if element.localName == "oMath" || element.localName == "oMathPara" {
-                    let text = XMLText.restore(element.descendants("t").compactMap(\.stringValue).joined())
-                    if !text.isEmpty { runs.append(Run(.text(text), change: change, link: link)) }
+                    let equation = EquationText(element)
+                    guard !equation.text.isEmpty else { continue }
+                    if equation.startsWithFraction || equation.endsWithFraction { fractions[runs.count] = equation }
+                    runs.append(Run(.text(equation.text), change: change, link: link))
                 }
                 continue
             }
@@ -379,18 +401,21 @@ public struct DocxReader {
     mutating func run(_ element: XMLElement, change: Change?, link: String?, into runs: inout [Run]) {
         let properties = element.w("rPr").map(Self.runProperties) ?? RunProperties()
         var at = 0
-        func add(_ kind: Run.Kind) {
+        func add(_ kind: Run.Kind, isSymbol: Bool = false, isInsideAtom: Bool = false, own: RunProperties? = nil) {
             // Text in a field's instructions (between its start and its result) isn't shown.
             if inInstruction, kind != .noteMark { return }
-            var made = Run(kind, properties: properties, change: change, link: link)
+            var made = Run(kind, properties: own?.over(properties) ?? properties, change: change, link: link)
             made.atom = at
+            made.isSymbol = isSymbol
+            made.isInsideAtom = isInsideAtom
             runs.append(made)
         }
         for child in Walk.contents(of: element) {
             at = atom
             atom += 1
             guard child.isWord else {
-                if child.localName == "AlternateContent" { add(.picture) }
+                if let symbol = child.extendedSymbol { add(.text(symbol), isSymbol: true, isInsideAtom: true) }
+                else if child.localName == "AlternateContent" { add(.picture) }
                 continue
             }
             switch child.localName {
@@ -402,7 +427,17 @@ public struct DocxReader {
             case "sym":
                 if let code = child.attr("char").flatMap({ UInt32($0, radix: 16) }),
                    let scalar = UnicodeScalar(code < 0x100 ? code + 0xF000 : code) {
-                    add(.text(Numbering.bullet(String(scalar))))
+                    add(.text(Self.symbol(scalar, font: child.attr("font"))), isSymbol: true)
+                }
+            case "ruby":
+                // Text with its reading written over it (furigana, say): the text, without the reading. It's one atom
+                // whatever runs it's in, so it takes the formatting of the first. Deleted text is only for a deletion.
+                let base = child.w("rubyBase").map { Walk.runs(in: $0) } ?? []
+                let names: Set = change?.survivesAccepting == false ? ["t", "delText"] : ["t"]
+                let pieces = base.flatMap(\.elements).filter { $0.isWord && names.contains($0.localName ?? "") }
+                let text = XMLText.restore(pieces.compactMap(\.stringValue).joined())
+                if !text.isEmpty {
+                    add(.text(text), isInsideAtom: true, own: base.first?.w("rPr").map(Self.runProperties))
                 }
             case "footnoteReference": if let id = child.attr("id") { add(.footnote(id)) }
             case "endnoteReference": if let id = child.attr("id") { add(.endnote(id)) }
@@ -429,6 +464,12 @@ public struct DocxReader {
             default: break
             }
         }
+    }
+
+    /// What an inserted symbol shows: the character its font has for a code of its own (F000 to F0FF), or `scalar` itself.
+    static func symbol(_ scalar: UnicodeScalar, font: String?) -> String {
+        let known = font?.lowercased() == "symbol" ? SymbolFont.character(scalar.value) : nil
+        return known ?? Numbering.bullet(String(scalar))
     }
 
     static func change(_ kind: Change.Kind, _ element: XMLElement) -> Change {
@@ -689,6 +730,21 @@ extension XMLElement {
             out += child.descendants(name)
         }
         return out
+    }
+
+    /// What a symbol written the newer way shows (w16se:symEx, whose code can be past FFFF: an emoji's), or nil when this
+    /// isn't one. Word puts it in alternate content, with the character as text for readers that don't know it. Its code
+    /// is a character's (00A9 is ©), unless it's one of a symbol font's own.
+    var extendedSymbol: String? {
+        if localName == "AlternateContent" {
+            guard let choice = elements.first(where: { $0.localName == "Choice" }), choice.elements.count == 1,
+                  choice.elements[0].localName == "symEx" else { return nil }
+            return choice.elements[0].extendedSymbol
+        }
+        guard localName == "symEx", uri == DocxReader.w16se,
+              let code = attr("char", namespaces: [DocxReader.w16se]).flatMap({ UInt32($0, radix: 16) }), code >= 0x20,
+              let scalar = UnicodeScalar(code) else { return nil }
+        return DocxReader.symbol(scalar, font: attr("font", namespaces: [DocxReader.w16se]))
     }
 
     /// A Word attribute (w:val, …), or one with no namespace by that name.

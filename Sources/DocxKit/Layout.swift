@@ -385,8 +385,9 @@ public struct DocxLayout {
             }
             switch run.kind {
             case .text(let text):
-                let shown = properties.caps ?? false || properties.smallCaps ?? false ? text.uppercased() : text
-                isText = shown.utf16.count == text.utf16.count
+                let capitals = properties.caps ?? false || properties.smallCaps ?? false
+                let shown = capitals && !run.isSymbol ? text.uppercased() : text
+                isText = !run.isInsideAtom && shown.utf16.count == text.utf16.count
                 out.append(NSAttributedString(string: shown, attributes: attributes))
             case .tab: out.append(NSAttributedString(string: "\t", attributes: attributes))
             case .lineBreak: out.append(NSAttributedString(string: "\u{2028}", attributes: attributes))

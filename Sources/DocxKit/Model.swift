@@ -205,6 +205,11 @@ public struct Run: Sendable {
     public var change: Change?
     /// Where it comes from in its paragraph: the atom it is (`Walk.atoms`), for what's edited to be found again.
     public var atom: Int?
+    /// Whether it's an inserted symbol, which capitals leave as it is (µ isn't the capital Μ).
+    var isSymbol = false
+    /// Whether its text is that of something inside its atom (an emoji's code, or the text under a ruby's
+    /// reading), and not the atom's own.
+    var isInsideAtom = false
     /// The address of a hyperlink it's in.
     public var link: String?
 

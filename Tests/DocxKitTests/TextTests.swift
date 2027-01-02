@@ -54,3 +54,88 @@ private func run(_ text: String) -> String { "<w:r><w:t xml:space=\"preserve\">\
         }
     }
 }
+
+@Suite struct EquationTests {
+    private func equation(_ inner: String) -> String {
+        "<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\">\(inner)</m:oMath>"
+    }
+
+    private func m(_ text: String) -> String { "<m:r><m:t xml:space=\"preserve\">\(text)</m:t></m:r>" }
+
+    private func fraction(_ over: String, _ under: String, type: String? = nil) -> String {
+        "<m:f><m:fPr>\(type.map { "<m:type m:val=\"\($0)\"/>" } ?? "")</m:fPr><m:num>\(over)</m:num><m:den>\(under)</m:den></m:f>"
+    }
+
+    @Test func aHalfIsNotTwelve() throws {
+        let half = fraction(m("1"), m("2"))
+        #expect(try paragraph(run("Use ") + equation(half) + run(" cup")).text == "Use 1/2 cup")
+        #expect(try paragraph(equation(fraction(m("1"), m("2"), type: "skw"))).text == "1/2")
+        // In a display equation too.
+        let display = "<m:oMathPara xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\">\(equation(half))</m:oMathPara>"
+        #expect(try paragraph(display).text == "1/2")
+    }
+
+    @Test func aFractionStandsApartFromANumberBeside() throws {
+        let half = fraction(m("1"), m("2"))
+        #expect(try paragraph(equation(m("2") + half)).text == "2 1/2")
+        #expect(try paragraph(equation(half + m("x"))).text == "1/2 x")
+        #expect(try paragraph(equation(half + half)).text == "1/2 1/2")
+        #expect(try paragraph(equation(m("y=") + half + m("+1"))).text == "y=1/2+1")
+        // Inside something else of the equation's too: a box, or a power of it.
+        #expect(try paragraph(equation(m("2") + "<m:box><m:e>\(half)</m:e></m:box>")).text == "2 1/2")
+        #expect(try paragraph(equation("<m:sSup><m:e>\(half)</m:e><m:sup>\(m("2"))</m:sup></m:sSup>")).text == "1/2 2")
+    }
+
+    /// Numbers typed beside the equation, in runs of their own.
+    @Test func aFractionStandsApartFromANumberTypedBesideIt() throws {
+        let half = equation(fraction(m("1"), m("2")))
+        #expect(try paragraph(run("2") + half + run(" cups")).text == "2 1/2 cups")
+        #expect(try paragraph(half + run("5 ml")).text == "1/2 5 ml")
+        #expect(try paragraph(half + half).text == "1/2 1/2")
+        #expect(try paragraph(run("2") + "<w:bookmarkEnd w:id=\"0\"/>" + half).text == "2 1/2")
+        #expect(try paragraph(run("Use ") + half + run(", then 3")).text == "Use 1/2, then 3")
+        // A number that's been deleted isn't beside it.
+        let deleted = "<w:del w:id=\"1\" w:author=\"Alice\"><w:r><w:delText>2</w:delText></w:r></w:del>"
+        let document = try Made.read(Made.docx(body: "<w:p>\(deleted)\(half)</w:p>"))
+        #expect(DocxLayout(document, markup: .accepted).text.string == "1/2\n")
+    }
+
+    @Test func aPowerWithAFractionInItIsMarked() throws {
+        let half = fraction(m("1"), m("2"))
+        #expect(try paragraph(equation("<m:sSup><m:e>\(m("10"))</m:e><m:sup>\(half)</m:sup></m:sSup>")).text == "10^(1/2)")
+        #expect(try paragraph(equation("<m:sSub><m:e>\(m("a"))</m:e><m:sub>\(half)</m:sub></m:sSub>")).text == "a_(1/2)")
+    }
+
+    /// As deep as a part may nest, on a thread with a small stack.
+    @Test func aFractionNestedDeepIsRead() async throws {
+        let deep = 250
+        let inner = String(repeating: "<m:f><m:num>", count: deep) + m("1")
+            + String(repeating: "</m:num><m:den>\(m("2"))</m:den></m:f>", count: deep)
+        let body = "<w:p>\(equation(inner))</w:p>"
+        let text = try await withCheckedThrowingContinuation { (done: CheckedContinuation<String, any Error>) in
+            let thread = Thread { done.resume(with: Result { Made.paragraphs(try Made.read(Made.docx(body: body)).body)[0].text }) }
+            thread.stackSize = 512 << 10
+            thread.start()
+        }
+        // Past the depth fractions are read to, the characters are still all there.
+        #expect(text.hasSuffix("/2)/2)/2"))
+        #expect(text.filter(\.isNumber) == "1" + String(repeating: "2", count: deep))
+    }
+
+    @Test func aPartOfSeveralTermsIsBracketed() throws {
+        #expect(try paragraph(equation(fraction(m("a+b"), m("2c")))).text == "(a+b)/2c")
+        #expect(try paragraph(equation(fraction(m("1"), fraction(m("3"), m("4"))))).text == "1/(3/4)")
+        #expect(try paragraph(equation(fraction(m("1.5"), m("1,000")))).text == "1.5/1,000")
+    }
+
+    @Test func aFractionWithNoLineOrAnEmptyPart() throws {
+        #expect(try paragraph(equation(fraction(m("5"), m("2"), type: "noBar"))).text == "5 2")
+        #expect(try paragraph(equation(fraction(m("5"), ""))).text == "5")
+    }
+
+    @Test func otherEquationsReadAsBefore() throws {
+        #expect(try paragraph(equation(m("a = ") + m("b") + m(" ") + m("c"))).text == "a = b c")
+        #expect(try paragraph(equation("<m:sSup><m:e>\(m("x"))</m:e><m:sup>\(m("2"))</m:sup></m:sSup>")).text == "x2")
+        #expect(try paragraph(run("Q1") + equation(m("2+2=4")) + run("5")).text == "Q12+2=45")
+    }
+}

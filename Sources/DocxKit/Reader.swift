@@ -19,6 +19,8 @@ public struct DocxReader {
                                               "http://purl.oclc.org/ooxml/wordprocessingml/main"]
     static let w14 = "http://schemas.microsoft.com/office/word/2010/wordml"
     static let w15 = "http://schemas.microsoft.com/office/word/2012/wordml"
+    static let mathNamespaces = ["http://schemas.openxmlformats.org/officeDocument/2006/math",
+                                 "http://purl.oclc.org/ooxml/officeDocument/math"]
     static let relationshipNamespaces = ["http://schemas.openxmlformats.org/officeDocument/2006/relationships",
                                          "http://purl.oclc.org/ooxml/officeDocument/relationships"]
 
@@ -54,6 +56,8 @@ public struct DocxReader {
     private var atom = 0
     private var ordinal: Int?
     private var hyperlinks: [String: String] = [:]
+    /// The equations in the paragraph being read that start or end with a fraction, by their place in its runs.
+    private var fractions: [Int: EquationText] = [:]
     /// How many tables deep reading is. Past `maxTableDepth`, a table's paragraphs are read as the paragraphs of the
     /// cell it's in, without recursion: a hostile file nests tables thousands deep, which overflowed the stack of a
     /// thread that isn't the main one. Their order, and so their ordinals, are Walk's still.
@@ -322,8 +326,23 @@ public struct DocxReader {
         }
         atom = 0
         // A field left open at the end of the last paragraph (one that runs over paragraphs) is read through here too.
+        fractions = [:]
         inlines(in: element, change: nil, link: nil, into: &paragraph.runs)
+        setFractionsApart(in: &paragraph.runs)
         return paragraph
+    }
+
+    /// Puts a space between a fraction at either end of an equation and a number typed beside it, as 2 and then ½ would
+    /// be 21/2. What's beside it is what shows there once every change is accepted.
+    private func setFractionsApart(in runs: inout [Run]) {
+        guard !fractions.isEmpty else { return }
+        let shown = runs.indices.filter { !runs[$0].kind.isMarker && runs[$0].change?.survivesAccepting != false }
+        for (left, right) in Swift.zip(shown, shown.dropFirst()) {
+            guard case .text(let before) = runs[left].kind, case .text(let after) = runs[right].kind,
+                  before.last?.isNumber == true, after.first?.isNumber == true else { continue }
+            if fractions[left]?.endsWithFraction ?? false { runs[left].kind = .text(before + " ") }
+            else if fractions[right]?.startsWithFraction ?? false { runs[right].kind = .text(" " + after) }
+        }
     }
 
     /// One paragraph read again after an edit, as `ordinal` of the body.
@@ -338,10 +357,12 @@ public struct DocxReader {
     mutating func inlines(in container: XMLElement, change: Change?, link: String?, into runs: inout [Run]) {
         for element in container.elements {
             guard element.isWord else {
-                // Equations: their text, plainly.
+                // Equations: their text, plainly, with a fraction's line as a slash.
                 if element.localName == "oMath" || element.localName == "oMathPara" {
-                    let text = XMLText.restore(element.descendants("t").compactMap(\.stringValue).joined())
-                    if !text.isEmpty { runs.append(Run(.text(text), change: change, link: link)) }
+                    let equation = EquationText(element)
+                    guard !equation.text.isEmpty else { continue }
+                    if equation.startsWithFraction || equation.endsWithFraction { fractions[runs.count] = equation }
+                    runs.append(Run(.text(equation.text), change: change, link: link))
                 }
                 continue
             }
